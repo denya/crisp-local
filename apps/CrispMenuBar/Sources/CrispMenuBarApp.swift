@@ -42,7 +42,11 @@ struct CrispPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             microphoneCard
+            if controller.accentReady && (controller.micMode.isAccent || controller.speakerMode == .accentFast || controller.speakerMode == .accentV2 || controller.speakerMode == .accentClarity) {
+                accentSettingsCard
+            }
             speakerCard
+            studioTestCard
 
             if let banner = controller.lastBanner {
                 HStack(spacing: 8) {
@@ -174,7 +178,10 @@ struct CrispPopoverView: View {
                 pickerRow(label: "Filter") {
                     Picker("Filter", selection: $controller.micMode) {
                         ForEach(MicMode.allCases) { mode in
-                            if mode != .deepfilter3 || controller.dfReady {
+                            let ok = (mode == .roomFocus || mode == .clean)
+                                || (mode == .deepfilter3 && controller.dfReady)
+                                || (mode.isAccent && controller.accentReady)
+                            if ok {
                                 Text(mode.title).tag(mode)
                             }
                         }
@@ -307,6 +314,167 @@ struct CrispPopoverView: View {
                 Text("Select \"Crisp Speaker\" in Meet, Zoom, or Slack.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+            }
+        }
+        .padding(Metrics.cardPad)
+        .background(
+            RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.8)
+                )
+        )
+    }
+
+    private var accentSettingsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Accent Settings", systemImage: "globe")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button("Choose WAV…") {
+                    controller.chooseCustomAccentRef()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            VStack(spacing: 6) {
+                pickerRow(label: "Target") {
+                    Picker("Target", selection: $controller.selectedAccentRefPath) {
+                        ForEach(controller.availableAccentRefs) { opt in
+                            Text(opt.name).tag(opt.path)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Voice")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .leading)
+                    Slider(value: $controller.accentVoicePreserve, in: 0.0...1.0, step: 0.05)
+                        .controlSize(.small)
+                    Text("\(Int(round(controller.accentVoicePreserve * 100)))%")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: Metrics.innerRadius, style: .continuous)
+                        .fill(Color.primary.opacity(0.045))
+                )
+
+                if !controller.availableLoras.isEmpty {
+                    pickerRow(label: "LoRA") {
+                        Picker("LoRA", selection: $controller.selectedLoraPath) {
+                            Text("None (Zero-shot)").tag("")
+                            ForEach(controller.availableLoras) { opt in
+                                Text(opt.name).tag(opt.path)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Text("Higher Voice % keeps your timbre; lower % shifts accent stronger.")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .padding(Metrics.cardPad)
+        .background(
+            RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
+                .fill(Color.accentColor.opacity(0.06))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 0.8)
+                )
+        )
+    }
+
+    private var studioTestCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Record & Listen")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(controller.studioStatusLine)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(controller.studioState == .recording ? .red : .secondary)
+                            .lineLimit(2)
+                    }
+                } icon: {
+                    Image(systemName: controller.studioState == .recording ? "record.circle.fill" : "waveform.circle")
+                        .foregroundStyle(controller.studioState == .recording ? .red : .secondary)
+                }
+
+                Spacer()
+
+                if controller.studioState == .recording {
+                    Button("Stop") {
+                        controller.stopStudioRecording()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                } else {
+                    Button(controller.studioState == .processing ? "Working…" : "Record") {
+                        controller.startStudioTest()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.studioState == .processing)
+                }
+            }
+
+            if controller.studioState == .ready {
+                HStack(spacing: 6) {
+                    Button {
+                        controller.playStudioTrack("original")
+                    } label: {
+                        Label(
+                            controller.playingStudioTrack == "original" ? "Stop Original" : "Original",
+                            systemImage: controller.playingStudioTrack == "original" ? "stop.fill" : "play.fill"
+                        )
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        controller.playStudioTrack("processed")
+                    } label: {
+                        Label(
+                            controller.playingStudioTrack == "processed" ? "Stop Processed" : "Processed",
+                            systemImage: controller.playingStudioTrack == "processed" ? "stop.fill" : "play.fill"
+                        )
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        controller.openStudioFolder()
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Open test WAVs in Finder")
+                }
             }
         }
         .padding(Metrics.cardPad)

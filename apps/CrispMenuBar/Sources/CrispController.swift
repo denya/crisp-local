@@ -2,18 +2,39 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 enum MicMode: String, CaseIterable, Identifiable {
     case deepfilter3 = "deepfilter3"
     case roomFocus = "room-focus"
     case clean = "clean"
+    case accentFast = "accent-fast"
+    case accentV2 = "accent-v2"
+    case accentClarity = "accent-clarity"
 
     var id: String { rawValue }
+    var isAccent: Bool {
+        switch self {
+        case .accentFast, .accentV2, .accentClarity: return true
+        default: return false
+        }
+    }
+    var accentPreset: String? {
+        switch self {
+        case .accentFast: return "fast"
+        case .accentV2: return "v2-accent"
+        case .accentClarity: return "clarity"
+        default: return nil
+        }
+    }
     var title: String {
         switch self {
         case .deepfilter3: return "DeepFilterNet3 + Focus (Best)"
         case .roomFocus: return "Werman Room Focus"
         case .clean: return "Werman Clean"
+        case .accentFast: return "EN Accent — Fast (~340 ms)"
+        case .accentV2: return "EN Accent — v2 (~635 ms)"
+        case .accentClarity: return "EN Accent — Clarity (~670 ms)"
         }
     }
     var subtitle: String {
@@ -21,8 +42,24 @@ enum MicMode: String, CaseIterable, Identifiable {
         case .deepfilter3: return "-67 dB dog bark · -24.5 dB distant voices · 0.76 ms"
         case .roomFocus: return "Werman v1.22 + near-field expander"
         case .clean: return "Werman v1.22 continuous denoise"
+        case .accentFast: return "Outgoing Seed-VC v1 (XLSR-tiny + HiFT)"
+        case .accentV2: return "Outgoing Seed-VC v2 (HuBERT-BSQ + BigVGAN)"
+        case .accentClarity: return "Outgoing Seed-VC v1 (Whisper-small + BigVGAN)"
         }
     }
+}
+
+enum StudioState: Equatable {
+    case idle
+    case recording
+    case processing
+    case ready
+}
+
+struct AccentOption: Identifiable, Hashable {
+    var id: String { path }
+    let name: String
+    let path: String
 }
 
 enum SpeakerMode: String, CaseIterable, Identifiable {
@@ -56,6 +93,21 @@ final class CrispController: ObservableObject {
     @Published var micMode: MicMode = .deepfilter3 { didSet { persistPrefs(); handleDeviceOrModeChange(side: "mic") } }
     @Published var speakerMode: SpeakerMode = .deepfilter3 { didSet { persistPrefs(); handleDeviceOrModeChange(side: "speaker") } }
 
+    // Accent settings (shared by outgoing Mic accent & incoming Speaker accent)
+    @Published var selectedAccentRefPath: String = "" { didSet { persistPrefs(); handleAccentSettingChange() } }
+    @Published var accentVoicePreserve: Double = 0.70 { didSet { persistPrefs(); handleAccentSettingChange() } }
+    @Published var selectedLoraPath: String = "" { didSet { persistPrefs(); handleAccentSettingChange() } }
+    @Published var availableAccentRefs: [AccentOption] = []
+    @Published var availableLoras: [AccentOption] = []
+
+    // Record & Listen (Studio self-test) state
+    @Published var studioState: StudioState = .idle
+    @Published var studioStatusLine: String = "Record yourself to test denoise or accent"
+    @Published var studioDurationSec: Double = 0
+    @Published var studioOriginalURL: URL? = nil
+    @Published var studioProcessedURL: URL? = nil
+    @Published var playingStudioTrack: String? = nil
+
     @Published var micLive: Bool = false
     @Published var speakerLive: Bool = false
     @Published var micStatusLine: String = "Standby"
@@ -77,6 +129,8 @@ final class CrispController: ObservableObject {
 
     private var micProc: Process?
     private var speakerProc: Process?
+    private var studioProc: Process?
+    private var playbackProc: Process?
     private var micPipe: Pipe?
     private var speakerPipe: Pipe?
     private var activeMicUID: String?
@@ -107,7 +161,13 @@ final class CrispController: ObservableObject {
         self.snapshot = CoreAudioMonitor.snapshot(excludingPIDs: [])
         self.launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
 
+        refreshAccentAssets()
         loadPrefs()
+        if selectedAccentRefPath.isEmpty, let first = availableAccentRefs.first {
+            loadingPrefs = true
+            selectedAccentRefPath = first.path
+            loadingPrefs = false
+        }
         loadRecorderSettings()
         refreshPendingReviewCount()
         setupSleepObservers()
@@ -187,12 +247,30 @@ final class CrispController: ObservableObject {
         if let m = dict["mic"] as? [String: Any], let uid = m["uid"] as? String { selectedMicUID = uid }
         if let s = dict["speaker"] as? [String: Any], let uid = s["uid"] as? String { selectedSpeakerUID = uid }
         if let mm = dict["micMode"] as? String, let parsed = MicMode(rawValue: mm) {
-            micMode = (parsed == .deepfilter3 && !dfReady) ? .roomFocus : parsed
+            if parsed == .deepfilter3 && !dfReady {
+                micMode = .roomFocus
+            } else if parsed.isAccent && !accentReady {
+                micMode = dfReady ? .deepfilter3 : .roomFocus
+            } else {
+                micMode = parsed
+            }
         } else {
             micMode = dfReady ? .deepfilter3 : .roomFocus
         }
         if let sm = dict["speakerAccent"] as? String, let parsed = SpeakerMode(rawValue: sm) {
             speakerMode = parsed
+        }
+        if let ref = dict["accentRefPath"] as? String, !ref.isEmpty, FileManager.default.fileExists(atPath: ref) {
+            selectedAccentRefPath = ref
+            if !availableAccentRefs.contains(where: { $0.path == ref }) {
+                availableAccentRefs.append(AccentOption(name: Self.prettyAssetName(ref), path: ref))
+            }
+        }
+        if let vp = dict["accentVoicePreserve"] as? Double {
+            accentVoicePreserve = max(0.0, min(1.0, vp))
+        }
+        if let lora = dict["accentLoraPath"] as? String, !lora.isEmpty, FileManager.default.fileExists(atPath: lora) {
+            selectedLoraPath = lora
         }
         if let en = dict["menuMicEnabled"] as? Bool { micEnabled = en }
         if let en = dict["menuSpeakerEnabled"] as? Bool { speakerEnabled = en }
@@ -205,6 +283,9 @@ final class CrispController: ObservableObject {
         var dict: [String: Any] = [
             "micMode": micMode.rawValue,
             "speakerAccent": speakerMode.rawValue,
+            "accentRefPath": selectedAccentRefPath,
+            "accentVoicePreserve": accentVoicePreserve,
+            "accentLoraPath": selectedLoraPath,
             "menuMicEnabled": micEnabled,
             "menuSpeakerEnabled": speakerEnabled,
             "menuAutoDetect": autoDetectCalls
@@ -288,6 +369,73 @@ final class CrispController: ObservableObject {
         } else {
             reconcile()
         }
+    }
+
+    private func handleAccentSettingChange() {
+        guard !loadingPrefs else { return }
+        if micLive && micMode.isAccent {
+            restartHelper(side: "mic")
+        }
+        let spkIsAccent = (speakerMode == .accentFast || speakerMode == .accentV2 || speakerMode == .accentClarity)
+        if speakerLive && spkIsAccent {
+            restartHelper(side: "speaker")
+        }
+    }
+
+    static func prettyAssetName(_ path: String) -> String {
+        let base = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        switch base {
+        case "neutral-en-us": return "US English (Samantha)"
+        case "en-us-ralph": return "US English (Ralph)"
+        case "en-gb-daniel": return "British English (Daniel)"
+        case "en-au-karen": return "Australian English (Karen)"
+        case "en-ie-moira": return "Irish English (Moira)"
+        default: return base.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
+        }
+    }
+
+    func refreshAccentAssets() {
+        let refDir = URL(fileURLWithPath: "\(repoRoot)/audio/live-accent/references", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(at: refDir, includingPropertiesForKeys: nil)) ?? []
+        var refs: [AccentOption] = []
+        var loras: [AccentOption] = []
+        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let ext = url.pathExtension.lowercased()
+            if ext == "wav" {
+                refs.append(AccentOption(name: Self.prettyAssetName(url.path), path: url.path))
+            } else if ext == "pt" || ext == "safetensors" {
+                loras.append(AccentOption(name: Self.prettyAssetName(url.path), path: url.path))
+            }
+        }
+        availableAccentRefs = refs
+        availableLoras = loras
+    }
+
+    func chooseCustomAccentRef() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Target Accent Reference WAV (3–5 sec clean speech)"
+        panel.allowedContentTypes = [.wav]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            if !availableAccentRefs.contains(where: { $0.path == url.path }) {
+                availableAccentRefs.append(AccentOption(name: Self.prettyAssetName(url.path), path: url.path))
+            }
+            selectedAccentRefPath = url.path
+            lastBanner = "Accent reference set to \(url.lastPathComponent)"
+        }
+    }
+
+    private func accentExtraArgs() -> [String] {
+        var extra: [String] = ["--voice-preserve", String(format: "%.2f", accentVoicePreserve)]
+        if !selectedAccentRefPath.isEmpty && FileManager.default.fileExists(atPath: selectedAccentRefPath) {
+            extra.append(contentsOf: ["--ref", selectedAccentRefPath])
+        }
+        if !selectedLoraPath.isEmpty && FileManager.default.fileExists(atPath: selectedLoraPath) {
+            extra.append(contentsOf: ["--lora", selectedLoraPath])
+        }
+        return extra
     }
 
     func reconcile() {
@@ -393,7 +541,12 @@ final class CrispController: ObservableObject {
                 return
             }
             let proc = Process()
-            if micMode == .deepfilter3 && dfReady {
+            if let preset = micMode.accentPreset, accentReady {
+                proc.executableURL = URL(fileURLWithPath: "\(repoRoot)/audio/live-accent/crisp-accent")
+                var args = ["--live", "--preset", preset, "--in-device", dev.name, "--out-device", "BlackHole 2ch"]
+                args.append(contentsOf: accentExtraArgs())
+                proc.arguments = args
+            } else if micMode == .deepfilter3 && dfReady {
                 proc.executableURL = URL(fileURLWithPath: "\(repoRoot)/audio/live-df/crisp-df")
                 proc.arguments = ["--live", "--in-device", dev.name, "--out-device", "BlackHole 2ch"]
             } else {
@@ -440,7 +593,9 @@ final class CrispController: ObservableObject {
                 proc.arguments = ["--live", "--in-device", "BlackHole 16ch", "--out-device", dev.name]
             case .accentFast where accentReady, .accentV2 where accentReady, .accentClarity where accentReady:
                 proc.executableURL = URL(fileURLWithPath: "\(repoRoot)/audio/live-accent/crisp-accent")
-                proc.arguments = ["--live", "--preset", speakerMode.rawValue, "--in-device", "BlackHole 16ch", "--out-device", dev.name]
+                var args = ["--live", "--preset", speakerMode.rawValue, "--in-device", "BlackHole 16ch", "--out-device", dev.name]
+                args.append(contentsOf: accentExtraArgs())
+                proc.arguments = args
             default:
                 proc.executableURL = URL(fileURLWithPath: "\(repoRoot)/audio/live-speaker/live-speaker")
                 proc.arguments = ["run", "--output", dev.uid, "--consent"]
@@ -818,8 +973,151 @@ final class CrispController: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func startStudioTest() {
+        guard studioState == .idle || studioState == .ready else { return }
+        stopStudioPlayback()
+        let wasLive = micLive
+        stopHelper(side: "mic", removeAlias: false)
+        studioState = .recording
+        studioStatusLine = "Recording up to 8s… speak now (click Stop when done)"
+
+        let devName = resolvedMic()?.name ?? "auto"
+        let outDir = crispLocalDir.appendingPathComponent("studio-test", isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let pyPath = FileManager.default.isExecutableFile(atPath: "\(repoRoot)/audio/live-accent/.venv/bin/python")
+            ? "\(repoRoot)/audio/live-accent/.venv/bin/python"
+            : "\(repoRoot)/audio/live-df/.venv/bin/python"
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pyPath)
+        var args = [
+            "\(repoRoot)/audio/test-record.py",
+            "--in-device", devName,
+            "--seconds", "8",
+            "--mode", micMode.rawValue,
+            "--voice-preserve", String(format: "%.2f", accentVoicePreserve),
+            "--out-dir", outDir.path
+        ]
+        if !selectedAccentRefPath.isEmpty {
+            args.append(contentsOf: ["--ref", selectedAccentRefPath])
+        }
+        if !selectedLoraPath.isEmpty {
+            args.append(contentsOf: ["--lora", selectedLoraPath])
+        }
+        proc.arguments = args
+        proc.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+
+        let errPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardError = errPipe
+        proc.standardOutput = outPipe
+
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor in
+                if text.contains("STATE:PROCESSING") {
+                    self?.studioState = .processing
+                    self?.studioStatusLine = self?.micMode.isAccent == true
+                        ? "Converting accent on Apple Silicon GPU…"
+                        : "Processing with DeepFilterNet3…"
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let ok = p.terminationStatus == 0
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.studioProc = nil
+                if ok,
+                   let json = try? JSONSerialization.jsonObject(with: outData) as? [String: Any],
+                   let orig = json["original"] as? String,
+                   let procPath = json["processed"] as? String {
+                    self.studioOriginalURL = URL(fileURLWithPath: orig)
+                    self.studioProcessedURL = URL(fileURLWithPath: procPath)
+                    self.studioDurationSec = (json["durationSec"] as? Double) ?? 0
+                    self.studioState = .ready
+                    self.studioStatusLine = String(format: "Recorded %.1fs · tap Play to compare", self.studioDurationSec)
+                } else {
+                    self.studioState = .idle
+                    self.studioStatusLine = "Test recording failed — check mic permission"
+                }
+                if wasLive { self.startHelper(side: "mic") }
+                self.reconcile()
+            }
+        }
+
+        do {
+            try proc.run()
+            studioProc = proc
+        } catch {
+            studioState = .idle
+            studioStatusLine = "Failed to start recorder: \(error.localizedDescription)"
+            if wasLive { startHelper(side: "mic") }
+        }
+    }
+
+    func stopStudioRecording() {
+        if let p = studioProc, p.isRunning, studioState == .recording {
+            p.terminate()
+            studioState = .processing
+            studioStatusLine = "Finishing recording & processing…"
+        }
+    }
+
+    func playStudioTrack(_ track: String) {
+        if playingStudioTrack == track {
+            stopStudioPlayback()
+            return
+        }
+        stopStudioPlayback()
+        let url = (track == "original") ? studioOriginalURL : studioProcessedURL
+        guard let fileURL = url, FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+        p.arguments = [fileURL.path]
+        p.terminationHandler = { [weak self] _ in
+            Task { @MainActor in
+                if self?.playingStudioTrack == track {
+                    self?.playingStudioTrack = nil
+                    self?.playbackProc = nil
+                }
+            }
+        }
+        do {
+            try p.run()
+            playbackProc = p
+            playingStudioTrack = track
+        } catch {
+            lastBanner = "Playback error: \(error.localizedDescription)"
+        }
+    }
+
+    func stopStudioPlayback() {
+        if let p = playbackProc, p.isRunning {
+            p.terminate()
+        }
+        playbackProc = nil
+        playingStudioTrack = nil
+    }
+
+    func openStudioFolder() {
+        let outDir = crispLocalDir.appendingPathComponent("studio-test", isDirectory: true)
+        NSWorkspace.shared.open(outDir)
+    }
+
     func shutdownAndQuit() {
         pollTimer?.invalidate()
+        stopStudioPlayback()
+        if let p = studioProc, p.isRunning { p.terminate() }
         stopHelper(side: "mic", removeAlias: true)
         stopHelper(side: "speaker", removeAlias: true)
         NSApplication.shared.terminate(nil)

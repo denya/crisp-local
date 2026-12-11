@@ -39,6 +39,8 @@ node_modules/
 # Install-specific generated files & local recordings
 extension/meet-authority.js
 sessions/
+data/
+runs/
 *.webm
 *.wav
 *.m4a
