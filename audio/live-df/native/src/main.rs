@@ -1132,6 +1132,11 @@ fn pick_f32_config(
     }
 }
 
+fn is_speaker_path(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("blackhole 16ch") || name.contains("crisp speaker")
+}
+
 fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let (Some(lib_path), Some(model_path)) =
         find_assets(args.lib_path.as_deref(), args.model_path.as_deref())
@@ -1177,7 +1182,7 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let in_ch = in_cfg.channels as usize;
     let out_ch = out_cfg.channels as usize;
 
-    let is_speaker_path = in_name.to_lowercase().contains("blackhole 16ch");
+    let is_speaker_path = is_speaker_path(&in_name);
     let use_focus = !is_speaker_path && !args.no_focus;
 
     let mut df = DeepFilterStream::new(
@@ -1209,7 +1214,7 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
 
     let stop_in = Arc::clone(&stop);
     let over_in = Arc::clone(&in_overruns);
-    let is_bh16 = is_speaker_path && in_ch >= 2;
+    let speaker_stereo = is_speaker_path && in_ch >= 2;
     let in_stream = in_dev
         .build_input_stream(
             &in_cfg,
@@ -1223,8 +1228,8 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                 }
                 if in_ch == 1 {
                     let _ = in_prod.push_slice(data);
-                } else if is_bh16 {
-                    // BlackHole 16ch speaker route: mix stereo channels 1+2 only
+                } else if speaker_stereo {
+                    // Speaker route: mix stereo channels 1+2 only
                     for f in 0..frames {
                         let base = f * in_ch;
                         let mono = 0.5 * (data[base] + data[base + 1]);
@@ -1439,6 +1444,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_audio_never_uses_near_field_focus() {
+        assert!(is_speaker_path("Crisp SPEAKER Tap"));
+        assert!(is_speaker_path("USB / BlackHole 16CH"));
+        assert!(!is_speaker_path("Crisp Microphone"));
+        assert!(!is_speaker_path("BlackHole 2ch"));
+    }
 
     #[test]
     fn resampler_roundtrip_zero_click_and_exact_pitch() {

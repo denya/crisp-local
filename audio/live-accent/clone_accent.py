@@ -26,8 +26,21 @@ import soundfile as sf
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[1]
 KOKORO_DIR = ROOT / ".cache" / "kokoro"
-DEFAULT_VOICE_REF = REPO / "data" / "voiceink" / "demo" / "denis_voice_ref_8s.wav"
-PARAKEET_MLX_PY = Path("/Users/denya/code/parakeet-tdt-0.6b-v3-fastapi-openai/.venv-mlx/bin/python")
+DEFAULT_VOICE_REF = Path(os.environ.get("CRISP_VOICE_REF", str(REPO / "data" / "voices" / "my_voice_ref.wav")))
+
+
+def resolve_parakeet_python() -> Path:
+    env_py = os.environ.get("CRISP_PARAKEET_MLX_PYTHON", "").strip()
+    if env_py and Path(env_py).is_file():
+        return Path(env_py)
+    for cand in [
+        ROOT / ".venv-mlx" / "bin" / "python",
+        REPO / ".venv-mlx" / "bin" / "python",
+        REPO.parent / "parakeet-tdt-0.6b-v3-fastapi-openai" / ".venv-mlx" / "bin" / "python",
+    ]:
+        if cand.is_file():
+            return cand
+    return Path(sys.executable)
 
 ACCENT_PRESETS = {
     "gb": {"label": "British (UK)", "kokoro_voice": "bm_george", "kokoro_lang": "en-gb", "say_voice": "Daniel"},
@@ -57,10 +70,11 @@ class ParakeetClient:
     """Persistent subprocess client for Parakeet MLX ASR."""
 
     def __init__(self) -> None:
-        if not PARAKEET_MLX_PY.is_file():
-            raise RuntimeError(f"Parakeet MLX Python not found at {PARAKEET_MLX_PY}")
+        parakeet_py = resolve_parakeet_python()
+        if not parakeet_py.is_file():
+            raise RuntimeError(f"Parakeet MLX Python not found (set CRISP_PARAKEET_MLX_PYTHON)")
         self.proc = subprocess.Popen(
-            [str(PARAKEET_MLX_PY), str(ROOT / "parakeet_worker.py")],
+            [str(parakeet_py), str(ROOT / "parakeet_worker.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

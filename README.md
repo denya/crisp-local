@@ -6,7 +6,9 @@
 
 **100% on-device bidirectional voice denoising, live English accent clarity, and a bot-free private meeting recorder for macOS (Apple Silicon).**
 
-No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Everything runs natively on your Mac via CoreAudio, SwiftUI, DeepFilterNet3, Seed-VC (MPS), local ASR, local Ollama coaching, and an isolated offline `gbrain` archive.
+No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Everything runs natively on your Mac via our own CoreAudio HAL driver (`CrispVirtualAudio.driver`), native Rust DeepFilterNet3 (`0.67 ms/frame`), SwiftUI, optional Neural Speaker Gate & cloned-voice accent, local ASR, local Ollama coaching, and an isolated offline `gbrain` archive.
+
+> **Fork highlights (`denya/crisp-local`):** See [`CHANGELOG.md`](CHANGELOG.md) for full technical benchmarks and upgrades over upstream `sliday/crisp-local` (native MIT CoreAudio HAL driver replacing BlackHole, Rust DF3 with AGC/bypass/FFT telemetry, Neural Speaker Gate, minimalist UI, and critical audio fixes), and [`audio/driver/README.md`](audio/driver/README.md) for driver signing & installation details.
 
 ---
 
@@ -15,8 +17,8 @@ No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Ev
 Point any coding agent (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, etc.) at this repository with this prompt:
 
 ```text
-Clone https://github.com/sliday/crisp-local into a local folder and install it on this Mac following the "Agent Installation Runbook" in README.md.
-Install missing CLI prerequisites (Node 22+, uv, ffmpeg, BlackHole 2ch & 16ch if absent), build all native helpers and Crisp.app, set up DeepFilterNet3 (and optional live accent), register the Chrome/Aside native messaging bridge, run the verification tests, launch Crisp.app, and tell me the exact 2 manual steps left (loading the unpacked extension and selecting Crisp Microphone / Crisp Speaker in my call app).
+Clone https://github.com/denya/crisp-local into a local folder and install it on this Mac following the "Agent Installation Runbook" in README.md.
+Install missing CLI prerequisites (Node 22+, uv, ffmpeg), build all native helpers and Crisp.app, set up DeepFilterNet3 (and optional live accent), register the Chrome/Aside native messaging bridge, run the verification tests, launch Crisp.app, and guide me through driver setup, loading the unpacked extension and selecting Crisp Microphone / Crisp Speaker in my call app.
 ```
 
 ### Agent Installation Runbook (Deterministic Steps)
@@ -29,9 +31,8 @@ Install missing CLI prerequisites (Node 22+, uv, ffmpeg, BlackHole 2ch & 16ch if
 # Core toolchain
 brew install ffmpeg uv node@22
 
-# Virtual audio loopback drivers (requires sudo + reboot or `sudo killall -9 coreaudiod`)
-brew install --cask blackhole-2ch
-brew install --cask blackhole-16ch
+# Build and test the native driver locally without installing it
+make -C audio/driver test
 
 # Optional: local LLM review + offline gbrain archive
 brew install ollama oven-sh/bun/bun
@@ -77,7 +78,10 @@ node --test extension/tests/*.test.mjs tests/*.test.mjs tests/browser/broker.tes
 node speakers/test-speakers.mjs
 /usr/bin/ruby audio/setup/test.rb
 
-# Full 5-stage CoreAudio + DSP + loopback + zero-crosstalk verification harness
+# Check native and fallback helper selection without opening any devices
+./apps/CrispMenuBar/Tests/run.sh
+
+# Optional legacy loopback harness for machines with both BlackHole drivers
 ./bin/crisp-test-audio
 
 # Optional: verify isolated offline gbrain adapter (creates & deletes synthetic temp DB)
@@ -91,7 +95,9 @@ node speakers/test-speakers.mjs
 ```bash
 open ./Crisp.app
 ```
-Then guide the user through the **2 manual GUI steps**:
+In **Settings → Devices & Routing**, choose **Install Crisp Audio Driver…** outside a call. Terminal asks for administrator approval and restarts Mac audio. See the [driver guide](audio/driver/README.md) for removal and verification. Existing BlackHole 2ch and 16ch installations continue to work when the four native devices are unavailable.
+
+Then complete these steps:
 1. **Load the unpacked browser extension:** Open `chrome://extensions` (or `aside://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder inside this repo.
 2. **Select virtual devices in your call app** (Google Meet, Zoom, Slack):
    - **Microphone:** `Crisp Microphone`
@@ -102,17 +108,17 @@ Then guide the user through the **2 manual GUI steps**:
 
 ## How It Works
 
-### 1. Isolated Dual-Pipe CoreAudio Routing (`-120 dB` Zero Crosstalk)
-Two completely separate virtual audio buses prevent echo and ensure caller audio never leaks back into your outgoing microphone:
+### 1. Two isolated CoreAudio buses
+Crisp.app prefers the native driver. Select only Crisp Microphone and Crisp Speaker in calls. Crisp Mic Sink and Crisp Speaker Tap are visible helper endpoints.
 
 ```text
 OUTGOING (Microphone)
   Physical Mic (Auto: MacBook / AirPods / Bluetooth 8–96 kHz)
     ──▶ DeepFilterNet3 + Near-Field Room Focus (48 kHz, 0.76 ms/frame)
-    ──▶ BlackHole 2ch ──▶ "Crisp Microphone" ──▶ Meet / Zoom / Slack
+    ──▶ "Crisp Mic Sink" ──▶ "Crisp Microphone" ──▶ Meet / Zoom / Slack
 
 INCOMING (Speaker)
-  Meet / Zoom / Slack ──▶ "Crisp Speaker" (BlackHole 16ch, ch 1–2)
+  Meet / Zoom / Slack ──▶ "Crisp Speaker" ──▶ "Crisp Speaker Tap"
     ──▶ DeepFilterNet3 Denoise  OR  Seed-VC Live EN Accent (MPS GPU)
     ──▶ Physical Headphones / Speakers (Auto-follows macOS default)
 ```

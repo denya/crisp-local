@@ -54,25 +54,24 @@ struct CrispSettings: View {
             Section("Virtual devices") {
                 ForEach(Side.allCases, id: \.self) { side in
                     HStack {
-                        VStack(alignment: .leading) {
-                            Text("Crisp " + side.title)
-                            Text(side.cable).font(.caption).foregroundStyle(.secondary)
-                        }
+                        Text("Crisp " + side.title)
                         Spacer()
-                        if controller.installed(side) {
-                            let available = side == .mic ? controller.snapshot.hasCrispMicAlias : controller.snapshot.hasCrispSpeakerAlias
-                            if available {
-                                Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(CrispStyle.green)
-                            } else {
-                                Button("Set Up") { controller.setup(side) }
-                            }
-                        } else if controller.onDisk(side) {
-                            Text("Restart Mac to finish setup").foregroundStyle(.secondary)
+                        if controller.snapshot.hasCrispDriver {
+                            Label("Connected (Crisp Native Driver)", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(CrispStyle.green)
+                        } else if controller.installed(side) {
+                            let ready = side == .mic ? controller.snapshot.hasCrispMicAlias : controller.snapshot.hasCrispSpeakerAlias
+                            Text(ready ? "Connected (" + side.cable + ")" : "Connecting " + side.cable + "…")
+                                .foregroundStyle(ready ? CrispStyle.green : Color.secondary)
                         } else {
-                            Button("Install " + side.cable + "…") { controller.setup(side) }
-                                .help("Open the BlackHole installer in Terminal")
+                            Text(controller.onDisk(side) ? "Restart Mac to finish setup" : "Not installed")
+                                .foregroundStyle(.secondary)
                         }
                     }
+                }
+                if !controller.snapshot.hasCrispDriver {
+                    Button("Install Crisp Audio Driver…") { controller.installDriver() }
+                        .help("Opens Terminal for administrator approval. Installing restarts Mac audio.")
                 }
                 Text("In your call app, select Crisp Microphone and Crisp Speaker. Turning noise cancellation off keeps audio flowing.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -134,8 +133,7 @@ struct CrispSettings: View {
         case "en-gb-daniel": "British English (Daniel)"
         case "en-au-karen": "Australian English (Karen)"
         case "en-ie-moira": "Irish English (Moira)"
-        case "denis_voice_ref": "Denis (4.5s)"
-        case "denis_voice_ref_8s": "Denis (8s · Best)"
+        case "my_voice_ref": "My Voice (Enrolled)"
         default: URL(fileURLWithPath: path).lastPathComponent
         }
     }

@@ -1,0 +1,78 @@
+# Changelog — `denya/crisp-local` Fork
+
+Technical improvements and architecture upgrades on top of upstream [`sliday/crisp-local`](https://github.com/sliday/crisp-local).
+
+---
+
+## 1. Native Virtual Audio HAL Driver (`CrispVirtualAudio.driver`)
+
+Replaced the dependency on two third-party BlackHole casks (`blackhole-2ch` + `blackhole-16ch`) and both Aggregate Device alias workarounds (`crisp-mic-alias` / `speaker-alias`) with our own zero-dependency, MIT-licensed macOS userspace CoreAudio HAL plug-in ([`audio/driver/`](audio/driver/README.md)):
+
+- **Pure C11 `<CoreAudio/AudioServerPlugIn.h>` universal binary (`arm64` + `x86_64`)** — no kext, no DriverKit entitlements, zero external libraries.
+- **Two physically isolated virtual audio buses (`-∞ dB` crosstalk, exact zeros):**
+  - Outgoing Mic bus: `Crisp Mic Sink` (output) → 65,536-frame atomic lock-free ring buffer → `Crisp Microphone` (input).
+  - Incoming Speaker bus: `Crisp Speaker` (output, with hardware volume & mute controls) → 65,536-frame atomic lock-free ring buffer → `Crisp Speaker Tap` (input).
+- **Real-time safety & clock accuracy:**
+  - Zero mutexes in `DoIOOperation` / `GetZeroTimeStamp`; atomic per-slot frame tags with automatic stale-buffer silence guard (exact zeros after 120 ms without a writer — never loops stale audio).
+  - Supports 5 sample rates (`16, 24, 44.1, 48, 96 kHz`, default `48 kHz`), max clock drift measured at `0.4558` ticks.
+  - Verified in-process without root via `audio/driver/test_driver.c` (plus ASan + UBSan): `corr = 1.000000000` over 154,200 frames on both buses, 0 NaNs, 0 wrap-around errors.
+- **Automatic BlackHole fallback:** `Crisp.app` prefers `CrispVirtualAudio.driver` when installed and seamlessly falls back to BlackHole 2ch / 16ch if absent.
+- **Signing, permissions & reload:**
+  - Local source builds (`./audio/driver/build.sh`) use **ad-hoc signing** (`codesign --force --deep --sign -`) — no Apple Developer ID or notarization required for local Apple Silicon installs. (External `.pkg`/`.dmg` distribution requires Developer ID + notarization due to Gatekeeper quarantine.)
+  - `Info.plist` sets `AudioServerPlugIn_SandboxSafe = true`. `./audio/driver/install.sh` installs into `/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver` (`root:wheel`, `755`) and restarts CoreAudio via `sudo killall -9 coreaudiod` (**no Mac reboot required**).
+
+---
+
+## 2. Native Rust CoreAudio DeepFilterNet3 Engine (`crisp-df-native`)
+
+Upgraded and compiled the native Rust 48 kHz DeepFilterNet3 binary ([`audio/live-df/native/src/main.rs`](audio/live-df/native/src/main.rs)) with `RUSTFLAGS="-C target-cpu=native"`, LTO, and strip, bringing full feature parity with the Python runtime and making it the default backend in `Crisp.app`:
+
+- **Apple Silicon performance:** `0.666 ms` mean per 10 ms frame (**RTF `0.0666` — 15× faster than real time**), `p95 = 0.692 ms`, `max = 0.796 ms` (~2× tighter tail jitter vs Python's `1.375 ms` max, zero Python GIL / ~250 MB venv overhead, DSP thread promoted to `QOS_CLASS_USER_INTERACTIVE` with lock-free SPSC ring buffers).
+- **Adaptive Speech-Gated AGC + Soft Limiter (`--no-agc` to disable):** smoothly lifts quiet microphones and quiet remote callers (e.g. `-46 dBFS → -22 dBFS`) strictly on speech frames (`LSNR >= 1.5 dB`) with a `0.95 * tanh(x / 0.95)` soft brickwall limiter — zero clipping and zero noise pumping.
+- **Seamless live Bypass / Pass-through (`--bypass`, `SIGUSR1` / `SIGUSR2`):** toggling Noise Cancellation OFF in `Crisp.app` switches the live bridge to clean pass-through without restarting the process, dropping PID, or breaking an active Meet/Zoom call.
+- **20 Hz 16-band Goertzel FFT Spectrum Telemetry:** emits compact `METRIC {...}` JSON lines (`inRms`, `outRms`, `lsnr`, `bypass`, 16 log-spaced `inBands` / `outBands` from 80 Hz → 12 kHz) to drive the live IN/OUT spectrograms in `Crisp.app`.
+- **Unit tested:** 6/6 Rust release tests pass (`agc`, `spectrum_meter`, `resampler`, `postprocessor`, `output_drainer`, `speaker_route_detection`).
+
+---
+
+## 3. Neural Speaker Gate — "My Voice Lock" (Optional Backend)
+
+Added an opt-in hybrid denoiser + speaker verification backend ([`audio/live-df/speaker_gate.py`](audio/live-df/speaker_gate.py), [`audio/live-df/enroll_voice.py`](audio/live-df/enroll_voice.py)) selectable in **Settings → Audio & Quality → Microphone backend**:
+
+- Combines DeepFilterNet3 with an asynchronous 192-d `CAMPPlus` speaker similarity gate over a 1.0 s sliding window (runs off the 10 ms audio loop).
+- Enroll your own voice in one command:
+  ```bash
+  audio/live-accent/.venv/bin/python audio/live-df/enroll_voice.py --input my_voice.wav
+  ```
+- **Measured isolation (48 kHz, vs DeepFilterNet3 baseline):** preserves enrolled owner speech (`-1.1 dB`, zero spectral artifacts) while ducking nearby female speech by **`-21.9 dB`** and competing deep male speech by **`-14.3 dB`**, reopening immediately when the owner resumes speaking.
+
+---
+
+## 4. Cloned-Voice Accent Pipeline (Optional Experimental Feature)
+
+Replaced the unstable direct speech-to-speech AR accent path (`--convert-style`, removed) with a clean, optional three-stage cloned-voice accent pipeline ([`audio/live-accent/clone_accent.py`](audio/live-accent/clone_accent.py) + [`parakeet_worker.py`](audio/live-accent/parakeet_worker.py)) that works on both **outgoing microphone** and **incoming speaker**:
+
+- **Stage 1 (Local ASR):** Persistent Parakeet TDT 0.6B v3 MLX worker (`~680 ms` per 7.9 s clip on Apple Silicon MLX).
+- **Stage 2 (Native Accent TTS):** Clean native-accent synthesis (`gb`, `us`, `au`, `ie`; automatically uses local `kokoro-onnx` if present, with macOS TTS fallback).
+- **Stage 3 (Zero-Shot Voice Clone):** Single-pass Seed-VC v2 CFM + BigVGAN (`clone_utterance`) strictly onto your enrolled voice WAV (`918 ms` for 6.4 s of audio — **7× faster than real time**, zero chunk seams, loudness-matched with 0% clipping).
+- Supports both offline A/B testing (`--benchmark`) and clause-streaming live mode (`--live` with 380 ms pause VAD + `SIGUSR1`/`SIGUSR2` bypass + 16-band telemetry).
+
+---
+
+## 5. Minimalist `Crisp.app` UI/UX Overhaul
+
+Redesigned the macOS SwiftUI menu bar app ([`apps/CrispMenuBar/`](apps/CrispMenuBar/)):
+
+- **Clean macOS Control Center popover (`326 px`):** removed legacy filter dropdowns (`Werman Room Focus`, `Werman Clean`, `RNNoise`), 3-band EQ, noise gate clutter, `gbrain` toggle, and `Auto-detect` checkbox from the main panel.
+- **Live 4-second scrolling IN/OUT spectrograms** on both Microphone and Speaker cards + one-click **Mic Preview** icon in the header to verify live audio without joining a call.
+- **Dedicated Settings window (`⌘,`):** three clean tabs (`Audio & Quality`, `Devices & Routing`, `Voice & Accent`) exposing real controls (Noise Reduction dB, Voice Focus, Auto Volume AGC, Native Rust DF3 vs My Voice Lock backend, one-click Crisp Audio Driver installer, experimental accent toggle).
+- **Reliable `Test Mic` (Record & Listen):** native AVFoundation microphone capture with live timer, Cancel support, progress/error reporting, and A/B playback (`Play Original` / `Play Processed`) — works even without any virtual driver installed.
+
+---
+
+## 6. Critical Bugfixes & Reliability
+
+- **Quiet-voice dropout fix:** lowered hardcoded `-45 dB` silence gate to `-60 dB` and added automatic RMS leveling (`AdaptiveAGC` + benchmark normalization) so quiet microphones/callers (`-46 dBFS`) are never chopped into silence or clicks.
+- **Benchmark exit-code & state fixes:** reset `_caller_style` / `_caller_active_blocks` after MPS kernel warm-up; stopped `--benchmark` from exiting non-zero when `p95` exceeded `block_ms` despite valid audio output.
+- **Self-test pipe deadlock fix:** eliminated nested stdout/stderr pipe deadlocks in `audio/test-record.py` and moved capture into native AVFoundation in `Studio.swift`.
+- **Speaker route focus detection:** updated both Rust and Python DF3 engines to detect `"Crisp Speaker"` in addition to `"BlackHole 16ch"` so incoming multi-caller speech never gets near-field ducked.

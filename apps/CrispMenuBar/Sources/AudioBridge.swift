@@ -161,8 +161,8 @@ final class AudioBridge: ObservableObject {
     private func startRaw(_ next: Pipeline) {
         let capture = AudioCapture()
         raw = capture
-        capture.start(source: side == .mic ? next.device : side.uid,
-                      destination: side == .mic ? side.uid : next.device) { [weak self, weak capture] _, level in
+        capture.start(source: side == .mic ? next.device : next.virtualUID,
+                      destination: side == .mic ? next.virtualUID : next.device) { [weak self, weak capture] _, level in
             guard let self, let capture, self.raw === capture else { return }
             if self.desiredBypass && self.helper != nil {
                 self.generation = UUID()

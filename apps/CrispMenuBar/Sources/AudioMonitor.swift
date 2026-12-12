@@ -66,6 +66,8 @@ struct AudioDeviceInfo: Identifiable, Hashable {
 
 struct AudioSnapshot: Equatable {
     let devices: [AudioDeviceInfo]
+    let hasCrispDriver: Bool
+    let hasCrispDriverOnDisk: Bool
     let hasBlackHole2ch: Bool
     let hasBlackHole2chOnDisk: Bool
     let hasBlackHole16ch: Bool
@@ -84,6 +86,10 @@ struct AudioSnapshot: Equatable {
 }
 
 final class CoreAudioMonitor {
+    static let crispDriverMicUID = "app.crisp-local.driver.mic"
+    static let crispDriverMicSinkUID = "app.crisp-local.driver.mic-sink"
+    static let crispDriverSpeakerUID = "app.crisp-local.driver.speaker"
+    static let crispDriverSpeakerTapUID = "app.crisp-local.driver.speaker-tap"
     static let blackHole2chUID = "BlackHole2ch_UID"
     static let blackHole16chUID = "BlackHole16ch_UID"
     static let crispMicAliasUID = "app.crisp-local.blackhole2ch.mic"
@@ -148,6 +154,12 @@ final class CoreAudioMonitor {
         getUInt32(id, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0
     }
 
+    static func driverLoaded(_ devices: [AudioDeviceInfo]) -> Bool {
+        let loaded = Set(devices.filter(\.isAlive).map(\.uid))
+        return [crispDriverMicUID, crispDriverMicSinkUID, crispDriverSpeakerUID, crispDriverSpeakerTapUID]
+            .allSatisfy(loaded.contains)
+    }
+
     static func snapshot(excludingPIDs: Set<pid_t>) -> AudioSnapshot {
         let sys = AudioObjectID(kAudioObjectSystemObject)
         let defIn: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultInputDevice)
@@ -184,6 +196,11 @@ final class CoreAudioMonitor {
             ))
         }
 
+        let nativeMic = devs.first { $0.uid == crispDriverMicUID }?.id ?? 0
+        let nativeSpeaker = devs.first { $0.uid == crispDriverSpeakerUID }?.id ?? 0
+        let micIDs = [nativeMic, micAliasID, bh2ID].filter { $0 != 0 }
+        let speakerIDs = [nativeSpeaker, spkAliasID, bh16ID].filter { $0 != 0 }
+
         // A running browser on a different device is not a Crisp call. Match both
         // direction and device, excluding our own bridge even on the raw cables.
         var activeInputApps: [String] = []
@@ -192,15 +209,15 @@ final class CoreAudioMonitor {
         for obj in procIDs {
             let pid = getPID(obj, kAudioProcessPropertyPID)
             guard pid > 0, pid != getpid(), !excludingPIDs.contains(pid) else { continue }
-            func uses(_ input: Bool, alias: AudioDeviceID, cable: AudioDeviceID) -> Bool {
+            func uses(_ input: Bool, devices: [AudioDeviceID]) -> Bool {
                 let running = input ? kAudioProcessPropertyIsRunningInput : kAudioProcessPropertyIsRunningOutput
                 guard getUInt32(obj, running) != 0 else { return false }
                 let scope = input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
                 return getIDs(obj, kAudioProcessPropertyDevices, scope)
-                    .contains { $0 != 0 && ($0 == alias || $0 == cable) }
+                    .contains(where: devices.contains)
             }
-            let mic = uses(true, alias: micAliasID, cable: bh2ID)
-            let speaker = uses(false, alias: spkAliasID, cable: bh16ID)
+            let mic = uses(true, devices: micIDs)
+            let speaker = uses(false, devices: speakerIDs)
             guard mic || speaker else { continue }
             let bundle = getString(obj, kAudioProcessPropertyBundleID)
             let name = bundle.lowercased().contains("google.chrome") ? "Google Chrome" :
@@ -209,8 +226,8 @@ final class CoreAudioMonitor {
             if mic && !activeInputApps.contains(name) { activeInputApps.append(name) }
             if speaker && !activeOutputApps.contains(name) { activeOutputApps.append(name) }
         }
-        let crispMicInUse = !activeInputApps.isEmpty || (micAliasID != 0 && isDeviceRunningSomewhere(micAliasID))
-        let crispSpeakerInUse = !activeOutputApps.isEmpty || (spkAliasID != 0 && isDeviceRunningSomewhere(spkAliasID))
+        let crispMicInUse = !activeInputApps.isEmpty || [nativeMic, micAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
+        let crispSpeakerInUse = !activeOutputApps.isEmpty || [nativeSpeaker, spkAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
 
         let fm = FileManager.default
         let hasBH2Disk = fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
@@ -218,6 +235,8 @@ final class CoreAudioMonitor {
 
         return AudioSnapshot(
             devices: devs,
+            hasCrispDriver: driverLoaded(devs),
+            hasCrispDriverOnDisk: fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver"),
             hasBlackHole2ch: hasBH2,
             hasBlackHole2chOnDisk: hasBH2Disk,
             hasBlackHole16ch: hasBH16,

@@ -17,7 +17,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 ACCENT_VENDOR = ROOT / "audio" / "live-accent" / ".vendor" / "seed-vc"
 ACCENT_CACHE = ROOT / "audio" / "live-accent" / ".cache" / "hf"
-DEFAULT_VOICEPRINT = Path(__file__).resolve().parent / "denis_voiceprint.npy"
+DEFAULT_VOICEPRINT = Path(os.environ.get("CRISP_VOICEPRINT", str(Path(__file__).resolve().parent / "voiceprint.npy")))
 
 
 class NeuralSpeakerGate:

@@ -760,9 +760,10 @@ def cmd_live(args: argparse.Namespace) -> int:
     in_sr = _pick_stream_rate(sd, in_idx, in_ch, int(round(in_info["default_samplerate"])), is_input=True)
     out_sr = _pick_stream_rate(sd, out_idx, out_ch, int(round(out_info["default_samplerate"])), is_input=False)
 
-    # Auto-disable near-field voice focus on the Speaker path (BlackHole 16ch input) so
+    # Auto-disable near-field voice focus on the incoming speaker path so
     # multiple remote callers at different volumes are never ducked against each other.
-    is_speaker_path = "blackhole 16ch" in str(in_info.get("name", "")).lower()
+    input_name = str(in_info.get("name", "")).lower()
+    is_speaker_path = "blackhole 16ch" in input_name or "crisp speaker" in input_name
     use_focus = (not is_speaker_path) and (not getattr(args, "no_focus", False))
 
     # Bluetooth HFP inputs (<44.1 kHz) deliver irregular 15-30 ms SCO bursts; use native
@@ -980,7 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-agc", action="store_true", help="Disable adaptive speech-gated automatic gain control")
     ap.add_argument("--bypass", action="store_true", help="Start in clean pass-through bypass mode (toggle live via SIGUSR1/SIGUSR2)")
     ap.add_argument("--speaker-gate", action="store_true", help="Enable Neural Speaker Gate (My Voice Lock via CAMPPlus voiceprint)")
-    ap.add_argument("--voice-profile", default=None, help="Path to 192-d speaker voiceprint .npy (default: denis_voiceprint.npy)")
+    ap.add_argument("--voice-profile", default=None, help="Path to 192-d speaker voiceprint .npy (default: audio/live-df/voiceprint.npy)")
     return ap
 
 

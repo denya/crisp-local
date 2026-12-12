@@ -91,8 +91,8 @@ final class CrispController: ObservableObject {
         return devices.first { $0.transportBadge == "Built-in" } ?? devices.first
     }
 
-    func installed(_ side: Side) -> Bool { side == .mic ? snapshot.hasBlackHole2ch : snapshot.hasBlackHole16ch }
-    func onDisk(_ side: Side) -> Bool { side == .mic ? snapshot.hasBlackHole2chOnDisk : snapshot.hasBlackHole16chOnDisk }
+    func installed(_ side: Side) -> Bool { snapshot.hasCrispDriver || (side == .mic ? snapshot.hasBlackHole2ch : snapshot.hasBlackHole16ch) }
+    func onDisk(_ side: Side) -> Bool { snapshot.hasCrispDriverOnDisk || (side == .mic ? snapshot.hasBlackHole2chOnDisk : snapshot.hasBlackHole16chOnDisk) }
 
     private func saveSettings() {
         pendingSettings = nil
@@ -115,7 +115,7 @@ final class CrispController: ObservableObject {
                 bridge.stop(onDisk(side) ? "Restart Mac to finish setup" : "Set up in Settings")
                 continue
             }
-            if !(side == .mic ? snapshot.hasCrispMicAlias : snapshot.hasCrispSpeakerAlias) {
+            if !snapshot.hasCrispDriver && !(side == .mic ? snapshot.hasCrispMicAlias : snapshot.hasCrispSpeakerAlias) {
                 ensureAlias(side)
             }
             guard let device = resolved(side) else {
@@ -125,7 +125,7 @@ final class CrispController: ObservableObject {
             let active = side == .mic ? snapshot.crispMicInUse : snapshot.crispSpeakerInUse
             let names = side == .mic ? snapshot.activeInputAppNames : snapshot.activeOutputAppNames
             let preview = side == .mic && previewMic && !active
-            bridge.reconcile(engines.pipeline(settings, side: side, device: device),
+            bridge.reconcile(engines.pipeline(settings, side: side, device: device, native: snapshot.hasCrispDriver),
                              enabled: settings.enabled(side), needed: active || preview || !settings.autoDetect,
                              app: preview ? "Mic preview" : names.first,
                              mix: engines.supportsMix(settings, side) ? settings.mix(side) : nil)
@@ -133,7 +133,7 @@ final class CrispController: ObservableObject {
     }
 
     private func ensureAlias(_ side: Side) {
-        guard !ensuring.contains(side), Date() >= nextEnsure[side, default: .distantPast] else { return }
+        guard !snapshot.hasCrispDriver, !ensuring.contains(side), Date() >= nextEnsure[side, default: .distantPast] else { return }
         ensuring.insert(side)
         nextEnsure[side] = Date().addingTimeInterval(6)
         let command = Command(path: repoRoot + "/audio/" + side.aliasTool, args: ["ensure"])
@@ -156,6 +156,7 @@ final class CrispController: ObservableObject {
         studio.stopPlayback()
         mic.stop("Off")
         speaker.stop("Off")
+        guard !snapshot.hasCrispDriver else { return }
         for side in Side.allCases {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: repoRoot + "/audio/" + side.aliasTool)
@@ -187,14 +188,13 @@ final class CrispController: ObservableObject {
             for path in paths where !path.isEmpty && !result.contains(path) { result.append(path) }
             return result
         }
-        let demo8 = repoRoot + "/data/voiceink/demo/denis_voice_ref_8s.wav"
-        let demo = repoRoot + "/data/voiceink/demo/denis_voice_ref.wav"
+        let voicesDir = URL(fileURLWithPath: repoRoot + "/data/voices")
+        let localVoices = ((try? FileManager.default.contentsOfDirectory(at: voicesDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .map(\.path)
+            .sorted()
         references = files(["wav"], including: [settings.target])
-        voices = files([], including: [
-            FileManager.default.fileExists(atPath: demo8) ? demo8 : "",
-            FileManager.default.fileExists(atPath: demo) ? demo : "",
-            settings.voice
-        ])
+        voices = files([], including: localVoices + [settings.voice])
         adapters = files(["pt", "safetensors"], including: [settings.lora])
     }
 
@@ -226,21 +226,18 @@ final class CrispController: ObservableObject {
         } catch { lastBanner = error.localizedDescription }
     }
 
-    func setup(_ side: Side) {
-        if installed(side) {
-            nextEnsure[side] = .distantPast
-            ensureAlias(side)
+    func installDriver() {
+        let path = repoRoot + "/audio/driver/install.sh"
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            lastBanner = "Missing installer at " + path
             return
         }
-        guard let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].first(where: FileManager.default.isExecutableFile) else {
-            NSWorkspace.shared.open(URL(string: "https://existential.audio/blackhole/")!)
-            return
-        }
-        // Terminal can present Homebrew's interactive administrator prompt.
+        let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
+                          .replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "Terminal"
             activate
-            do script "\(brew) install --cask blackhole-\(side.channels)"
+            do script (quoted form of "\(escaped)")
         end tell
         """
         var problem: NSDictionary?

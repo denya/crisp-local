@@ -7,7 +7,13 @@ enum Side: CaseIterable {
     var symbol: String { self == .mic ? "mic.fill" : "speaker.wave.2.fill" }
     var channels: String { self == .mic ? "2ch" : "16ch" }
     var cable: String { "BlackHole " + channels }
-    var uid: String { self == .mic ? CoreAudioMonitor.blackHole2chUID : CoreAudioMonitor.blackHole16chUID }
+    func endpoint(native: Bool) -> (name: String, uid: String) {
+        if native {
+            return self == .mic ? ("Crisp Mic Sink", CoreAudioMonitor.crispDriverMicSinkUID)
+                                : ("Crisp Speaker Tap", CoreAudioMonitor.crispDriverSpeakerTapUID)
+        }
+        return (cable, self == .mic ? CoreAudioMonitor.blackHole2chUID : CoreAudioMonitor.blackHole16chUID)
+    }
     var aliasTool: String { self == .mic ? "live-mic/.build/crisp-mic-alias" : "live-speaker/.build/crisp-speaker-alias" }
 }
 
@@ -70,7 +76,13 @@ struct AudioSettings: Codable, Equatable {
         set { outputMix = newValue }
     }
 
-    func mix(_ side: Side) -> Mix { side == .mic ? micMix : speakerMix }
+    func mix(_ side: Side) -> Mix {
+        if side == .mic { return micMix }
+        // Live control updates must preserve the engine's caller-audio policy.
+        var mix = speakerMix
+        mix.focus = false
+        return mix
+    }
     var backend = Backend.deepFilter
     var micAccent = false, speakerAccent = false
     var mode = AccentMode.cloneAccent
@@ -109,10 +121,8 @@ struct AudioSettings: Codable, Equatable {
             s.target = dict["accentRefPath"] as? String ?? ""
             s.lora = dict["accentLoraPath"] as? String ?? ""
             s.preservation = dict["accentVoicePreserve"] as? Double ?? 0.7
-            let voice8s = root + "/data/voiceink/demo/denis_voice_ref_8s.wav"
-            let voice = root + "/data/voiceink/demo/denis_voice_ref.wav"
-            if FileManager.default.fileExists(atPath: voice8s) { s.voice = voice8s }
-            else if FileManager.default.fileExists(atPath: voice) { s.voice = voice }
+            let voice = root + "/data/voices/my_voice_ref.wav"
+            if FileManager.default.fileExists(atPath: voice) { s.voice = voice }
         }
         s.micUID = (dict["mic"] as? [String: Any])?["uid"] as? String ?? "auto"
         s.speakerUID = (dict["speaker"] as? [String: Any])?["uid"] as? String ?? "auto"
@@ -182,6 +192,7 @@ struct Pipeline: Equatable {
     let signalBypass: Bool
     let accent: Bool
     let device: String
+    let virtualUID: String
 }
 
 struct Engines {
@@ -198,7 +209,7 @@ struct Engines {
     }
 
     var hasNativeDF: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-df/native/target/release/crisp-df-native") }
-    var voiceprintPath: String { root + "/audio/live-df/denis_voiceprint.npy" }
+    var voiceprintPath: String { root + "/audio/live-df/voiceprint.npy" }
     var hasSpeakerGate: Bool { FileManager.default.isReadableFile(atPath: voiceprintPath) }
     var bvc: String { root + "/audio/live-bvc/crisp-bvc" }
     var hasBVC: Bool { FileManager.default.isExecutableFile(atPath: bvc) }
@@ -210,16 +221,17 @@ struct Engines {
         accent = Engine(root: root, name: "accent")
     }
 
-    func pipeline(_ s: AudioSettings, side: Side, device: AudioDeviceInfo) -> Pipeline {
-        let live = ["--live", "--in-device", side == .mic ? device.name : side.cable,
-                    "--out-device", side == .mic ? side.cable : device.name]
+    func pipeline(_ s: AudioSettings, side: Side, device: AudioDeviceInfo, native: Bool) -> Pipeline {
+        let endpoint = side.endpoint(native: native)
+        let live = ["--live", "--in-device", side == .mic ? device.name : endpoint.name,
+                    "--out-device", side == .mic ? endpoint.name : device.name]
         var args = live
         let engine: Engine
         if s.accent(side) {
             if s.mode == .cloneAccent {
                 let py = root + "/audio/live-accent/.venv/bin/python"
                 let cmd = Command(path: py, args: [root + "/audio/live-accent/clone_accent.py"] + live + s.accentArguments)
-                return Pipeline(command: cmd, signalBypass: true, accent: true, device: device.uid)
+                return Pipeline(command: cmd, signalBypass: true, accent: true, device: device.uid, virtualUID: endpoint.uid)
             }
             engine = accent
             args += s.accentArguments
@@ -229,15 +241,15 @@ struct Engines {
             if !mix.focus { sgArgs.append("--no-focus") }
             if !mix.agc { sgArgs.append("--no-agc") }
             return Pipeline(command: Command(path: root + "/audio/live-df/crisp-df", args: sgArgs),
-                            signalBypass: true, accent: false, device: device.uid)
+                            signalBypass: true, accent: false, device: device.uid, virtualUID: endpoint.uid)
         } else if side == .mic && s.backend == .werman {
             let cmd = Command(path: root + "/audio/live-mic/live-mic",
-                              args: ["--backend", "werman", "run", "--mic", device.uid, "--sink", side.uid,
+                              args: ["--backend", "werman", "run", "--mic", device.uid, "--sink", endpoint.uid,
                                      "--mode", s.micMix.focus ? "room-focus" : "clean", "--consent"])
-            return Pipeline(command: cmd, signalBypass: false, accent: false, device: device.uid)
+            return Pipeline(command: cmd, signalBypass: false, accent: false, device: device.uid, virtualUID: endpoint.uid)
         } else if side == .mic && s.backend == .bvc && hasBVC {
             return Pipeline(command: Command(path: bvc, args: args), signalBypass: false,
-                            accent: false, device: device.uid)
+                            accent: false, device: device.uid, virtualUID: endpoint.uid)
         } else {
             engine = df
             if !supportsMix(s, side) {
@@ -252,6 +264,6 @@ struct Engines {
         // where the native wrapper would otherwise add a script argument.
         let prefix = supportsMix(s, side) ? [] : engine.prefix
         return Pipeline(command: Command(path: engine.path, args: prefix + args),
-                        signalBypass: engine.signalBypass, accent: s.accent(side), device: device.uid)
+                        signalBypass: engine.signalBypass, accent: s.accent(side), device: device.uid, virtualUID: endpoint.uid)
     }
 }

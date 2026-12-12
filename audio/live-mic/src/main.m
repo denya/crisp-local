@@ -153,17 +153,17 @@ static const char *validate(NSString *mic, NSString *sink, AudioDeviceID *m,
   if (!*m)
     return "No such microphone UID";
   if (!*s)
-    return "No such output UID: install the optional BlackHole 2ch driver "
-           "yourself before selecting it";
+    return "No such output UID: install Crisp Audio Driver or BlackHole 2ch";
   if (!physical(number(*m, kAudioDevicePropertyTransportType)))
     return "Input must be a physical microphone, not a "
            "virtual/aggregate/unknown device";
-  if (![sink isEqual:@"BlackHole2ch_UID"] ||
-      ![text(*s, kAudioObjectPropertyName) isEqual:@"BlackHole 2ch"] ||
-      number(*s, kAudioDevicePropertyTransportType) !=
-          kAudioDeviceTransportTypeVirtual)
-    return "Only standard BlackHole 2ch (BlackHole2ch_UID) is allowed as "
-           "output; physical speakers are never an allowed sink";
+  NSString *name = text(*s, kAudioObjectPropertyName);
+  BOOL native = [sink isEqual:@"app.crisp-local.driver.mic-sink"] &&
+                [name isEqual:@"Crisp Mic Sink"];
+  BOOL legacy = [sink isEqual:@"BlackHole2ch_UID"] && [name isEqual:@"BlackHole 2ch"];
+  if ((!native && !legacy) ||
+      number(*s, kAudioDevicePropertyTransportType) != kAudioDeviceTransportTypeVirtual)
+    return "Only Crisp Mic Sink or standard BlackHole 2ch is allowed as output";
   for (NSNumber *sel in @[
          @(kAudioHardwarePropertyDefaultOutputDevice),
          @(kAudioHardwarePropertyDefaultSystemOutputDevice)
@@ -179,9 +179,10 @@ static const char *validate(NSString *mic, NSString *sink, AudioDeviceID *m,
       !number(*s, kAudioDevicePropertyDeviceIsAlive))
     return "Device disconnected";
   if (!validInputStreams(*m, inFmt) || !validSinkStreams(*s, NO) ||
-      !validSinkStreams(*s, YES))
+      (legacy && !validSinkStreams(*s, YES)) ||
+      (native && ids(*s, kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput).count))
     return "Route requires a supported physical input PCM stream (8-96 kHz) "
-           "and 48 kHz duplex 2-channel BlackHole 2ch. Check Audio MIDI Setup "
+           "and a 48 kHz stereo virtual sink. Check Audio MIDI Setup "
            "manually; no formats are changed";
   return NULL;
 }
@@ -544,15 +545,15 @@ static int start(NSString *mic, NSString *sink, AudioDeviceID m,
     if (r.inRate == 48000u) {
       fprintf(stderr,
               "LIVE: %s (48 kHz) -> " DSP_NAME
-              "%s -> BlackHole 2ch. No playback/recording here. Meet mute does "
+              "%s -> %s. No playback/recording here. Meet mute does "
               "NOT stop this process. Ctrl-C stops.\n",
-              micName.UTF8String, modeTag);
+              micName.UTF8String, modeTag, text(s, kAudioObjectPropertyName).UTF8String);
     } else {
       fprintf(stderr,
               "LIVE: %s (%u Hz -> 48 kHz) -> " DSP_NAME
-              "%s -> BlackHole 2ch. No playback/recording here. Meet mute does "
+              "%s -> %s. No playback/recording here. Meet mute does "
               "NOT stop this process. Ctrl-C stops.\n",
-              micName.UTF8String, r.inRate, modeTag);
+              micName.UTF8String, r.inRate, modeTag, text(s, kAudioObjectPropertyName).UTF8String);
     }
   }
   uint64_t beforeIn = 0, beforeOut = 0;
@@ -577,7 +578,7 @@ static int start(NSString *mic, NSString *sink, AudioDeviceID m,
       meter[10] = '\0';
       const char *state = silentSecs >= 5
                               ? "NO INPUT (check mic mute/perm)"
-                              : outM >= 10 ? "SIGNAL -> BlackHole 2ch" : "quiet";
+                              : outM >= 10 ? "SIGNAL -> virtual mic" : "quiet";
       if (tty) {
         fprintf(stderr, "\r\033[2KLIVE [%s] in %+5.1f | out %+5.1f dB | %s",
                 meter, inDb, outDb, state);
@@ -675,8 +676,8 @@ int main(int argc, const char **argv) {
       live = check = NO;
     if (!(live || check) || !mic || !sink || (live && !consent)) {
       fputs("Usage: live-mic backend | list | check --mic PHYSICAL_UID|auto "
-            "--sink BlackHole2ch_UID [--mode clean|room-focus] | run --mic "
-            "PHYSICAL_UID|auto --sink BlackHole2ch_UID [--mode "
+            "--sink BlackHole2ch_UID|app.crisp-local.driver.mic-sink [--mode clean|room-focus] | run --mic "
+            "PHYSICAL_UID|auto --sink BlackHole2ch_UID|app.crisp-local.driver.mic-sink [--mode "
             "clean|room-focus] --consent\n",
             stderr);
       return 64;
@@ -701,8 +702,9 @@ int main(int argc, const char **argv) {
       NSString *micName = text(m, kAudioObjectPropertyName);
       printf("Route passes metadata checks only (%s, %.0f Hz -> 48000 Hz); no "
              "microphone opened. Confirm Meet speaker is physical headphones "
-             "and its microphone is BlackHole 2ch.\n",
-             micName.UTF8String, inFmt.mSampleRate);
+             "and its microphone is %s.\n",
+             micName.UTF8String, inFmt.mSampleRate,
+             [sink isEqual:@"BlackHole2ch_UID"] ? "BlackHole 2ch" : "Crisp Microphone");
       return 0;
     }
     return start(mic, sink, m, s);
