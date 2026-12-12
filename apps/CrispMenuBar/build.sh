@@ -10,16 +10,19 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "Compiling Crisp.app (arm64 SwiftUI + CoreAudio)..."
 mkdir -p /tmp/crisp-swift-cache
-swiftc -O -parse-as-library \
+make -s -C "$ROOT/audio/live-mic" .build/crisp-mic-alias
+"$ROOT/audio/live-speaker/speaker-alias" build
+swiftc -O -warnings-as-errors -parse-as-library \
   -module-cache-path /tmp/crisp-swift-cache \
   -target arm64-apple-macosx14.2 \
   -framework AppKit \
   -framework SwiftUI \
   -framework CoreAudio \
   -framework Combine \
-  "$DIR/Sources/AudioMonitor.swift" \
-  "$DIR/Sources/CrispController.swift" \
-  "$DIR/Sources/CrispMenuBarApp.swift" \
+  -framework AVFoundation \
+  -framework AudioToolbox \
+  -framework Accelerate \
+  "$DIR"/Sources/*.swift \
   -o "$BIN"
 
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -38,12 +41,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Crisp opens Terminal to install the BlackHole driver when you click Install in Settings.</string>
   <key>NSMicrophoneUsageDescription</key><string>Crisp Local processes your selected physical microphone locally on this Mac to remove background noise for your virtual Crisp Microphone.</string>
   <key>CrispRepoRoot</key><string>$ROOT</string>
 </dict>
 </plist>
 EOF
 
-# Ad-hoc sign so macOS keeps TCC Microphone permission stable across relaunches
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+plutil -lint "$APP/Contents/Info.plist"
+codesign --force --deep --sign - "$APP"
+codesign --verify --strict "$APP"
 echo "Built $APP successfully."
