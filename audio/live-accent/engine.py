@@ -794,38 +794,20 @@ class StreamingAccentConverterV2:
         return out_np, elapsed_ms, active
 
     @torch.no_grad()
-    def process_utterance_style(self, wav_16k_np):
+    def clone_utterance(self, wav_16k_np):
         """
-        Full AR + CFM accent/prosody conversion (convert_style=True) on a speech segment or utterance.
-        Returns (out_wave_22k_np, metrics_dict).
+        Single-pass Seed-VC v2 CFM + BigVGAN zero-shot voice cloning of a clean
+        target-accent speech utterance strictly onto the enrolled speaker voice.
+        Zero chunk seams, zero AR hallucinations.
         """
         t0 = time.perf_counter()
         wav_16k_t = torch.from_numpy(wav_16k_np.astype(np.float32, copy=False)).unsqueeze(0).to(self.device)
         src_mel_len = max(1, int(round(len(wav_16k_np) / 16000.0 * self.sr / self.hop)))
         with torch.autocast(device_type=self.device.type, dtype=self.dtype):
             src_wide = self.vc._process_content_features(wav_16k_t, is_narrow=False)
-            src_narrow = self.vc._process_content_features(wav_16k_t, is_narrow=True)
-            src_narrow_red, _ = self.vc.duration_reduction_func(src_narrow[0], 1)
-            ar_cond = self.vc.ar_length_regulator(
-                torch.cat([self.tgt_narrow_reduced, src_narrow_red], dim=0)[None]
-            )[0]
-            t_ar0 = time.perf_counter()
-            ar_out = self.vc.ar.generate(
-                ar_cond,
-                self.ref_wide,
-                top_p=self.top_p,
-                temperature=self.temperature,
-                repetition_penalty=self.repetition_penalty,
-            )
-            sync_device(self.device)
-            ar_ms = (time.perf_counter() - t_ar0) * 1000.0
-
-            out_mel_len = max(1, int(src_mel_len / max(1, src_wide.size(-1)) * ar_out.size(-1)))
-            cond, _ = self.vc.cfm_length_regulator(ar_out, ylens=torch.LongTensor([out_mel_len]).to(self.device))
+            cond, _ = self.vc.cfm_length_regulator(src_wide, ylens=torch.LongTensor([src_mel_len]).to(self.device))
             cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
-            # For AR+CFM, dual CFG preserves intelligibility much better than single CFG
-            cfg_rates = [max(self.cfg_rates[0], 0.7), self.cfg_rates[1]]
-            t_cfm0 = time.perf_counter()
+            cfg_rates = [max(self.cfg_rates[0], 0.5), self.cfg_rates[1]]
             vc_mel = self.vc.cfm.inference(
                 cat_cond,
                 torch.LongTensor([cat_cond.size(1)]).to(self.device),
@@ -838,30 +820,22 @@ class StreamingAccentConverterV2:
         vc_wave = self.vc.vocoder(vc_mel.float()).squeeze().clamp(-1.0, 1.0).cpu().numpy()
         vc_wave = _soft_normalize(vc_wave, target_rms=0.09, max_peak=0.85)
         sync_device(self.device)
-        cfm_voc_ms = (time.perf_counter() - t_cfm0) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
-        return vc_wave, {
-            "arMs": round(ar_ms, 1),
-            "arTokens": int(ar_out.size(-1)),
-            "cfmVocoderMs": round(cfm_voc_ms, 1),
-            "totalMs": round(total_ms, 1),
-        }
+        return vc_wave, {"totalMs": round(total_ms, 1)}
 
 
 def make_converter(eng, args):
     if eng["arch"] == "v2":
         return StreamingAccentConverterV2(
             eng,
-            args.ref,
+            args.voice_ref if (args.voice_ref and Path(args.voice_ref).is_file()) else args.ref,
             block_time=args.block_ms / 1000.0,
             extra_time=args.extra_time,
             extra_time_ce=args.extra_ce,
             diffusion_steps=args.steps,
             cfg_rate=args.cfg,
             intelligibility_cfg_rate=args.intelligibility_cfg,
-            convert_style=args.convert_style,
             voice_preserve=args.voice_preserve,
-            voice_ref_wav_path=args.voice_ref,
         )
     return StreamingAccentConverter(
         eng,
@@ -884,7 +858,6 @@ def cmd_benchmark(args):
         fp16=not args.fp32,
         lora_path=args.lora,
         lora_scale=args.lora_scale,
-        convert_style=args.convert_style,
     )
     load_sec = time.perf_counter() - t_load
     conv = make_converter(eng, args)
@@ -901,36 +874,26 @@ def cmd_benchmark(args):
         gain = min(0.08 / in_rms, 0.85 / in_peak)
         wav16 = (wav16 * gain).astype(np.float32)
 
-    # Seed-VC v2 AR+CFM mode (--preset v2-accent --convert-style): utterance/clause-level conversion
-    if eng["arch"] == "v2" and args.convert_style:
-        # Warm-up short 0.6s clip so MPS AR/CFM kernels compile before timing
-        warm_16k = np.random.default_rng(0).standard_normal(int(0.6 * 16000)).astype(np.float32) * 0.05
-        conv.process_utterance_style(warm_16k)
-
-        full_out, stats = conv.process_utterance_style(wav16)
+    # Single-pass pure CFM voice-cloning mode (--clone-utterance)
+    if eng["arch"] == "v2" and getattr(args, "clone_utterance", False):
+        warm_16k = np.random.default_rng(0).standard_normal(int(0.5 * 16000)).astype(np.float32) * 0.05
+        conv.clone_utterance(warm_16k)
+        full_out, stats = conv.clone_utterance(wav16)
         if args.output:
             sf.write(args.output, full_out, conv.sr, subtype="PCM_16")
         audio_ms = 1000.0 * len(wav16) / 16000.0
-        rtf = stats["totalMs"] / max(1.0, audio_ms)
         result = {
             "ok": len(full_out) > 0,
             "device": str(device),
             "preset": args.preset,
-            "mode": "v2-ar-cfm-utterance",
-            "convertStyle": True,
+            "mode": "v2-cfm-clone",
             "sampleRate": conv.sr,
             "loadSeconds": round(load_sec, 2),
             "steps": args.steps,
             "inputDurationMs": round(audio_ms, 1),
             "outputDurationMs": round(1000.0 * len(full_out) / conv.sr, 1),
-            "arMs": stats["arMs"],
-            "arTokens": stats["arTokens"],
-            "cfmVocoderMs": stats["cfmVocoderMs"],
             "totalInferMs": stats["totalMs"],
-            "rtf": round(rtf, 3),
-            "realtimeSafe": False,
-            "streamingNote": "AR+CFM convert_style is clause/utterance-buffered (~1.3s+ latency per 1.5s window due to autoregressive decoding); use --preset v2-accent (without --convert-style), fast, or clarity for sub-700ms block streaming.",
-            "lora": eng["lora"],
+            "rtf": round(stats["totalMs"] / max(1.0, audio_ms), 3),
             "outputWav": args.output,
         }
         print(json.dumps(result, indent=2))
@@ -1334,8 +1297,8 @@ def main():
     ap.add_argument("--extra-ce", type=float, default=None, help="Past content-encoder context in seconds")
     ap.add_argument("--cfg", type=float, default=0.7, help="CFG guidance rate (or similarity CFG for v2-accent)")
     ap.add_argument("--voice-preserve", type=float, default=0.80, help="Caller speaker-timbre preservation blend (0.0=reference voice, 0.80=preserve caller voice while softening accent)")
-    ap.add_argument("--intelligibility-cfg", type=float, default=0.0, help="Intelligibility CFG rate for v2-accent (0.0 for fast streaming, 0.7 for dual-CFG)")
-    ap.add_argument("--convert-style", action="store_true", help="Enable Seed-VC v2 AR+CFM accent/prosody conversion (utterance/clause mode; requires --preset v2-accent)")
+    ap.add_argument("--intelligibility-cfg", type=float, default=0.0, help="Intelligibility CFG rate for v2-accent (0.0 for fast streaming, 0.5 for single-pass clone)")
+    ap.add_argument("--clone-utterance", action="store_true", help="Single-pass CFM zero-shot voice cloning of a clean target-accent WAV onto --voice-ref / --ref")
     ap.add_argument("--lora", default=None, help="Optional LoRA adapter checkpoint (.pt or .safetensors) merged into DiT at load time (0 ms overhead)")
     ap.add_argument("--lora-scale", type=float, default=1.0, help="LoRA merge strength multiplier (default: 1.0)")
     ap.add_argument("--fp32", action="store_true", help="Disable fp16 autocast")
@@ -1350,12 +1313,10 @@ def main():
     args = ap.parse_args()
 
     p = PRESETS[args.preset]
-    if args.convert_style and p["arch"] != "v2":
-        ap.error("--convert-style requires --preset v2-accent")
     if args.block_ms is None:
         args.block_ms = p["default_block_ms"]
     if args.steps is None:
-        args.steps = 20 if (p["arch"] == "v2" and args.convert_style) else p["default_steps"]
+        args.steps = 16 if (p["arch"] == "v2" and args.clone_utterance) else p["default_steps"]
     if args.extra_time is None:
         args.extra_time = p["default_extra"]
     if args.extra_ce is None:

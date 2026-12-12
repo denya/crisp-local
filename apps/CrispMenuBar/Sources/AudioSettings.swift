@@ -13,18 +13,42 @@ enum Side: CaseIterable {
 
 enum Backend: String, Codable {
     case deepFilter = "DeepFilterNet3"
+    case speakerGate = "DeepFilterNet3 + My Voice Lock"
     case werman = "Werman"
     case bvc = "Personal-Voice BVC"
 }
 
 enum AccentMode: String, CaseIterable, Codable {
-    case v2 = "v2-accent", fast, clarity
+    case cloneAccent = "clone-accent", fast
     var label: String {
         switch self {
-        case .v2: "v2 Cloned Voice + Accent"
-        case .fast: "Fast Streaming"
-        case .clarity: "Clarity"
+        case .cloneAccent: "Cloned Voice + Accent (Parakeet + Kokoro)"
+        case .fast: "Fast Streaming (Seed-VC v1)"
         }
+    }
+}
+
+struct Mix: Codable, Equatable {
+    var strength = 100.0
+    var focus = true, agc = true
+    var gate = false
+    var threshold = -50.0
+    var bass = 0.0, mid = 0.0, treble = 0.0
+
+    var json: String {
+        let data = try! JSONEncoder().encode(self)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func adapter(_ root: String) -> String {
+        Bundle.main.path(forResource: "live_controls", ofType: "py")
+            ?? root + "/Crisp.app/Contents/Resources/live_controls.py"
+    }
+
+    func command(root: String, args: [String]) -> Command {
+        let folder = root + "/audio/live-df"
+        return Command(path: folder + "/.venv/bin/python",
+                       args: ["-B", "-u", Self.adapter(root), folder, json, "--no-agc", "--atten-lim", String(strength)] + args)
     }
 }
 
@@ -34,9 +58,22 @@ struct AudioSettings: Codable, Equatable {
     var autoDetect = true
     var focus = true, agc = true
     var attenuation = 100.0
+    // Optional on disk so the first release's preferences still decode.
+    private var inputMix: Mix?
+    private var outputMix: Mix?
+    var micMix: Mix {
+        get { inputMix ?? Mix(strength: attenuation, focus: focus, agc: agc) }
+        set { inputMix = newValue }
+    }
+    var speakerMix: Mix {
+        get { outputMix ?? Mix(strength: attenuation, focus: false, agc: agc) }
+        set { outputMix = newValue }
+    }
+
+    func mix(_ side: Side) -> Mix { side == .mic ? micMix : speakerMix }
     var backend = Backend.deepFilter
     var micAccent = false, speakerAccent = false
-    var mode = AccentMode.v2
+    var mode = AccentMode.cloneAccent
     var target = "", voice = "", lora = ""
     var preservation = 0.70
 
@@ -45,9 +82,14 @@ struct AudioSettings: Codable, Equatable {
     func uid(_ side: Side) -> String { side == .mic ? micUID : speakerUID }
 
     var accentArguments: [String] {
+        if mode == .cloneAccent {
+            var args: [String] = []
+            if !target.isEmpty { args += ["--ref", target] }
+            if !voice.isEmpty { args += ["--voice-ref", voice] }
+            return args
+        }
         var args = ["--preset", mode.rawValue, "--voice-preserve", String(preservation)]
         if !target.isEmpty { args += ["--ref", target] }
-        if mode == .v2 && !voice.isEmpty { args += ["--voice-ref", voice] }
         if !lora.isEmpty { args += ["--lora", lora] }
         return args
     }
@@ -67,8 +109,10 @@ struct AudioSettings: Codable, Equatable {
             s.target = dict["accentRefPath"] as? String ?? ""
             s.lora = dict["accentLoraPath"] as? String ?? ""
             s.preservation = dict["accentVoicePreserve"] as? Double ?? 0.7
+            let voice8s = root + "/data/voiceink/demo/denis_voice_ref_8s.wav"
             let voice = root + "/data/voiceink/demo/denis_voice_ref.wav"
-            if FileManager.default.fileExists(atPath: voice) { s.voice = voice }
+            if FileManager.default.fileExists(atPath: voice8s) { s.voice = voice8s }
+            else if FileManager.default.fileExists(atPath: voice) { s.voice = voice }
         }
         s.micUID = (dict["mic"] as? [String: Any])?["uid"] as? String ?? "auto"
         s.speakerUID = (dict["speaker"] as? [String: Any])?["uid"] as? String ?? "auto"
@@ -113,16 +157,23 @@ struct Engine {
         let folder = root + "/audio/live-" + name
         let python = folder + "/.venv/bin/python"
         let script = folder + "/engine.py"
-        // The optional Rust wrapper predates telemetry, AGC and signal control.
-        // Prefer the upgraded Python implementation when that binary shadows it.
+        let nativeBin = folder + "/native/target/release/crisp-df-native"
+        let hasNative = name == "df" && FileManager.default.isExecutableFile(atPath: nativeBin)
         let usePython = FileManager.default.isExecutableFile(atPath: python)
-        let shadowed = name == "df" && FileManager.default.isExecutableFile(atPath: folder + "/native/target/release/crisp-df-native")
-        path = shadowed && usePython ? python : folder + "/crisp-" + name
-        prefix = path == python ? [script] : []
-        let source = usePython ? (try? String(contentsOfFile: script, encoding: .utf8)) ?? "" : ""
-        signalBypass = source.contains("--bypass") && source.contains("signal.SIGUSR1") && source.contains("signal.SIGUSR2")
-        gainOn = source.contains("--agc")
-        gainOff = source.contains("--no-agc")
+        if hasNative {
+            path = nativeBin
+            prefix = []
+            signalBypass = true
+            gainOn = false
+            gainOff = true
+        } else {
+            path = folder + "/crisp-" + name
+            prefix = []
+            let source = usePython ? (try? String(contentsOfFile: script, encoding: .utf8)) ?? "" : ""
+            signalBypass = source.contains("--bypass") && source.contains("signal.SIGUSR1") && source.contains("signal.SIGUSR2")
+            gainOn = source.contains("--agc")
+            gainOff = source.contains("--no-agc")
+        }
     }
 }
 
@@ -136,6 +187,19 @@ struct Pipeline: Equatable {
 struct Engines {
     let root: String
     let df, accent: Engine
+    var supportsMix: Bool {
+        df.signalBypass && df.gainOff && FileManager.default.isReadableFile(atPath: Mix.adapter(root))
+    }
+
+    func supportsMix(_ s: AudioSettings, _ side: Side) -> Bool {
+        let mix = s.mix(side)
+        let customEQ = mix.gate || mix.bass != 0 || mix.mid != 0 || mix.treble != 0
+        return supportsMix && customEQ && !s.accent(side) && (side == .speaker || s.backend == .deepFilter)
+    }
+
+    var hasNativeDF: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-df/native/target/release/crisp-df-native") }
+    var voiceprintPath: String { root + "/audio/live-df/denis_voiceprint.npy" }
+    var hasSpeakerGate: Bool { FileManager.default.isReadableFile(atPath: voiceprintPath) }
     var bvc: String { root + "/audio/live-bvc/crisp-bvc" }
     var hasBVC: Bool { FileManager.default.isExecutableFile(atPath: bvc) }
     var hasWerman: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-mic/.build/werman/live-mic") }
@@ -152,24 +216,42 @@ struct Engines {
         var args = live
         let engine: Engine
         if s.accent(side) {
+            if s.mode == .cloneAccent {
+                let py = root + "/audio/live-accent/.venv/bin/python"
+                let cmd = Command(path: py, args: [root + "/audio/live-accent/clone_accent.py"] + live + s.accentArguments)
+                return Pipeline(command: cmd, signalBypass: true, accent: true, device: device.uid)
+            }
             engine = accent
             args += s.accentArguments
+        } else if side == .mic && s.backend == .speakerGate && hasSpeakerGate {
+            let mix = s.mix(side)
+            var sgArgs = live + ["--speaker-gate", "--voice-profile", voiceprintPath, "--atten-lim", String(Int(mix.strength))]
+            if !mix.focus { sgArgs.append("--no-focus") }
+            if !mix.agc { sgArgs.append("--no-agc") }
+            return Pipeline(command: Command(path: root + "/audio/live-df/crisp-df", args: sgArgs),
+                            signalBypass: true, accent: false, device: device.uid)
         } else if side == .mic && s.backend == .werman {
             let cmd = Command(path: root + "/audio/live-mic/live-mic",
                               args: ["--backend", "werman", "run", "--mic", device.uid, "--sink", side.uid,
-                                     "--mode", s.focus ? "room-focus" : "clean", "--consent"])
+                                     "--mode", s.micMix.focus ? "room-focus" : "clean", "--consent"])
             return Pipeline(command: cmd, signalBypass: false, accent: false, device: device.uid)
         } else if side == .mic && s.backend == .bvc && hasBVC {
             return Pipeline(command: Command(path: bvc, args: args), signalBypass: false,
                             accent: false, device: device.uid)
         } else {
             engine = df
-            args += ["--atten-lim", String(Int(s.attenuation))]
-            if !s.focus { args.append("--no-focus") }
-            if s.agc && engine.gainOn { args.append("--agc") }
-            if !s.agc && engine.gainOff { args.append("--no-agc") }
+            if !supportsMix(s, side) {
+                let mix = s.mix(side)
+                args += ["--atten-lim", String(Int(mix.strength))]
+                if !mix.focus { args.append("--no-focus") }
+                if mix.agc && engine.gainOn { args.append("--agc") }
+                if !mix.agc && engine.gainOff { args.append("--no-agc") }
+            }
         }
-        return Pipeline(command: Command(path: engine.path, args: engine.prefix + args),
+        // The adapter imports engine.py itself, including on installations
+        // where the native wrapper would otherwise add a script argument.
+        let prefix = supportsMix(s, side) ? [] : engine.prefix
+        return Pipeline(command: Command(path: engine.path, args: prefix + args),
                         signalBypass: engine.signalBypass, accent: s.accent(side), device: device.uid)
     }
 }

@@ -37,8 +37,8 @@ final class Studio: ObservableObject {
         guard let device else { error = "Connect a microphone to record a test."; return }
         stopPlayback()
         let folder = directory.appendingPathComponent("studio-test", isDirectory: true)
-        if settings.micAccent {
-            recordAccent(root: root, settings: settings, device: device, folder: folder)
+        if settings.micAccent || Engines(root: root).supportsMix {
+            recordNative(root: root, settings: settings, device: device, folder: folder)
             return
         }
         let audio = root + "/audio"
@@ -48,14 +48,14 @@ final class Studio: ObservableObject {
             return
         }
         var args = ["-u", audio + "/test-record.py", "--in-device", device.name, "--seconds", "8",
-                    "--mode", "deepfilter3", "--out-dir", folder.path, "--atten-lim", String(Int(settings.attenuation))]
-        if !settings.focus { args.append("--no-focus") }
+                    "--mode", "deepfilter3", "--out-dir", folder.path, "--atten-lim", String(Int(settings.micMix.strength))]
+        if !settings.micMix.focus { args.append("--no-focus") }
         run(Command(path: python, args: args), root: root)
     }
 
     // The recorder's nested Accent subprocess can fill its stdout pipe while
     // test-record.py waits for stderr. Capture here and own the model directly.
-    private func recordAccent(root: String, settings: AudioSettings, device: AudioDeviceInfo, folder: URL) {
+    private func recordNative(root: String, settings: AudioSettings, device: AudioDeviceInfo, folder: URL) {
         begin()
         let id = token
         take = (folder, root, settings)
@@ -81,17 +81,42 @@ final class Studio: ObservableObject {
         }
     }
 
-    func processAccent(root: String, settings: AudioSettings, folder: URL, duration: Double) {
+    func processTake(root: String, settings: AudioSettings, folder: URL, duration: Double) {
         if !busy { begin() }
         let original = folder.appendingPathComponent("original.wav").path
         let processed = folder.appendingPathComponent("processed.wav").path
         clip = Clip(original: original, processed: processed, durationSec: duration)
-        var args = settings.accentArguments + ["--benchmark", "--input", original, "--output", processed]
-        if settings.mode == .v2 {
-            args.append("--convert-style")
-            if settings.voice.isEmpty { args += ["--voice-ref", original] }
+        if !settings.micAccent {
+            receive("STATE:PROCESSING")
+            let engines = Engines(root: root)
+            if settings.backend == .speakerGate && engines.hasSpeakerGate {
+                var args = ["--benchmark", "--speaker-gate", "--voice-profile", engines.voiceprintPath,
+                            "--atten-lim", String(Int(settings.micMix.strength)),
+                            "--input", original, "--output", processed]
+                if !settings.micMix.focus { args.append("--no-focus") }
+                if !settings.micMix.agc { args.append("--no-agc") }
+                launch(Command(path: root + "/audio/live-df/crisp-df", args: args), root: root)
+            } else if engines.supportsMix(settings, .mic) {
+                let args = ["--benchmark", "--input", original, "--output", processed]
+                launch(settings.micMix.command(root: root, args: args), root: root)
+            } else {
+                var args = ["--benchmark", "--atten-lim", String(Int(settings.micMix.strength)),
+                            "--input", original, "--output", processed]
+                if !settings.micMix.focus { args.append("--no-focus") }
+                if !settings.micMix.agc { args.append("--no-agc") }
+                launch(Command(path: root + "/audio/live-df/crisp-df", args: args), root: root)
+            }
+            return
         }
         receive("STATE:LOADING_MODEL")
+        if settings.mode == .cloneAccent {
+            var args = [root + "/audio/live-accent/clone_accent.py", "--benchmark", "--input", original, "--output", processed]
+            args += settings.accentArguments
+            if settings.voice.isEmpty { args += ["--voice-ref", original] }
+            launch(Command(path: root + "/audio/live-accent/.venv/bin/python", args: args), root: root)
+            return
+        }
+        let args = settings.accentArguments + ["--benchmark", "--input", original, "--output", processed]
         launch(Command(path: root + "/audio/live-accent/crisp-accent", args: args), root: root)
     }
 
@@ -208,7 +233,7 @@ final class Studio: ObservableObject {
                 guard let self, self.token == id else { return }
                 switch result {
                 case .success(let duration):
-                    self.processAccent(root: take.root, settings: take.settings, folder: take.folder, duration: duration)
+                    self.processTake(root: take.root, settings: take.settings, folder: take.folder, duration: duration)
                 case .failure(let error): self.cancel(error.localizedDescription)
                 }
             }

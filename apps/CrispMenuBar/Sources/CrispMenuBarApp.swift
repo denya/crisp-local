@@ -27,27 +27,47 @@ private struct MenuIcon: View {
     }
 }
 
-private extension View {
+extension View {
     func card() -> some View {
-        padding(14)
-            .background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(.primary.opacity(0.07)))
+        padding(12)
+            .background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(.primary.opacity(0.07)))
     }
 }
 
 struct CrispPopoverView: View {
     @ObservedObject var controller: CrispController
+    @State var expanded: Side?
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 9) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(Color(red: 0.06, green: 0.42, blue: 0.35).gradient, in: RoundedRectangle(cornerRadius: 9))
+        let height = max(380, (NSScreen.main?.visibleFrame.height ?? 800) - 48)
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }.frame(height: height)
+        }
+        .frame(width: 396)
+        .frame(maxHeight: height)
+        .fixedSize(horizontal: false, vertical: true)
+        .tint(CrispStyle.button)
+        .onDisappear { controller.previewMic = false }
+    }
+
+    private var content: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                if let icon = CrispStyle.icon {
+                    Image(nsImage: icon).resizable().frame(width: 30, height: 30)
+                }
                 Text("Crisp").font(.system(size: 19, weight: .bold, design: .rounded))
                 Spacer()
+                Button {
+                    controller.previewMic.toggle()
+                } label: {
+                    Label(controller.previewMic ? "Stop preview" : "Mic preview",
+                          systemImage: controller.previewMic ? "stop.circle.fill" : "waveform")
+                }
+                .controlSize(.small)
+                .help("Run the microphone while this panel is open. No recording is saved.")
                 Button(action: controller.showSettings) {
                     Image(systemName: "gearshape").font(.title3).frame(width: 28, height: 28)
                 }
@@ -57,10 +77,8 @@ struct CrispPopoverView: View {
                 .keyboardShortcut(",", modifiers: .command)
             }
             .padding(.horizontal, 3)
-            RouteCard(bridge: controller.mic, enabled: $controller.settings.micEnabled,
-                      device: controller.resolved(.mic)?.name, accent: controller.settings.micAccent)
-            RouteCard(bridge: controller.speaker, enabled: $controller.settings.speakerEnabled,
-                      device: controller.resolved(.speaker)?.name, accent: controller.settings.speakerAccent)
+            RouteCard(controller: controller, bridge: controller.mic, expanded: $expanded)
+            RouteCard(controller: controller, bridge: controller.speaker, expanded: $expanded)
             StudioCard(studio: controller.studio, record: controller.record,
                        preview: controller.settings.micAccent ? "Accent conversion" : "Noise cancellation")
             if let message = controller.lastBanner {
@@ -79,8 +97,7 @@ struct CrispPopoverView: View {
             .padding(.horizontal, 5)
             .padding(.top, 2)
         }
-        .padding(14)
-        .frame(width: 376)
+        .padding(12)
     }
 }
 
@@ -98,98 +115,7 @@ struct Notice: View {
     }
 }
 
-private struct RouteCard: View {
-    @ObservedObject var bridge: AudioBridge
-    @Binding var enabled: Bool
-    let device: String?
-    let accent: Bool
-    var side: Side { bridge.side }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: side.symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.teal)
-                    .frame(width: 34, height: 34)
-                    .background(.teal.opacity(0.12), in: Circle())
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
-                        Text(side.title).font(.system(size: 14, weight: .semibold))
-                        Text("· " + side.direction).foregroundStyle(.secondary)
-                    }
-                    Text(device ?? "No connected device")
-                        .foregroundStyle(.secondary).font(.caption).lineLimit(1).truncationMode(.middle)
-                }
-                Spacer(minLength: 0)
-                if accent {
-                    Label("Accent", systemImage: "flask").font(.caption).foregroundStyle(.purple)
-                }
-            }
-            HStack {
-                Text("Noise Cancellation").fontWeight(.medium)
-                Spacer()
-                Text(enabled ? "ON" : "OFF").font(.caption.bold()).foregroundStyle(.secondary)
-                Toggle("\(side.title) Noise Cancellation", isOn: $enabled)
-                    .labelsHidden().toggleStyle(.switch).tint(.teal)
-                    .help("When off, audio passes through Crisp unchanged.")
-            }
-            SpectrumView(meter: bridge.spectrum, showReduction: enabled && !accent, status: bridge.status,
-                         active: bridge.running, bypass: bridge.bypass)
-            if let message = bridge.error { ErrorDetail(message: message) }
-        }.card()
-    }
-}
-
-private struct SpectrumView: View {
-    @ObservedObject var meter: Spectrum
-    let showReduction: Bool
-    let status: String
-    let active: Bool
-    let bypass: Bool
-
-    var body: some View {
-        VStack(spacing: 6) {
-            row("IN", meter.input, .secondary)
-            row("OUT", meter.output, bypass ? .secondary : .teal)
-            HStack(spacing: 6) {
-                Circle().fill(active ? (bypass ? Color.orange : .teal) : .secondary.opacity(0.5))
-                    .frame(width: 6, height: 6)
-                Text(status).lineLimit(1)
-                Spacer(minLength: 2)
-                if showReduction, let reduction = meter.reduction {
-                    Text("\(reduction) dB level").monospacedDigit().foregroundStyle(.teal).fontWeight(.medium)
-                        .help("Estimated change in level from input to output")
-                }
-            }
-            .frame(height: 15)
-            .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func row(_ title: String, _ levels: [Double], _ color: Color) -> some View {
-        HStack(spacing: 6) {
-            Text(title).font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.secondary).frame(width: 22, alignment: .leading)
-            Canvas { context, size in
-                let step = size.width / CGFloat(levels.count)
-                for (index, level) in levels.enumerated() {
-                    let height = 3 + (size.height - 3) * sqrt(level)
-                    let rect = CGRect(x: CGFloat(index) * step, y: (size.height - height) / 2,
-                                      width: step - 3, height: height)
-                    context.fill(Path(roundedRect: rect, cornerRadius: 2),
-                                 with: .color(color.opacity(0.28 + 0.72 * sqrt(level))))
-                }
-            }
-            .frame(height: 18)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title == "IN" ? "Input level" : "Output level")
-        .accessibilityValue("\(Int((levels.max() ?? 0) * 100)) percent")
-    }
-}
-
-private struct ErrorDetail: View {
+struct ErrorDetail: View {
     let message: String
     var body: some View {
         ScrollView {
@@ -220,14 +146,14 @@ private struct StudioCard: View {
                 } else {
                     Button(action: record) {
                         Label(studio.phase == .ready ? "Record Again" : "Record", systemImage: "record.circle")
-                    }.buttonStyle(.borderedProminent).tint(.teal)
+                    }.buttonStyle(.borderedProminent).tint(CrispStyle.button)
                 }
             }
             Text(studio.phase == .idle && studio.error == nil && studio.status != "Cancelled" ? "\(preview) · 8-second microphone test" : studio.status)
                 .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if studio.phase == .recording {
-                ProgressView(value: studio.level).tint(.teal).accessibilityLabel("Microphone level")
+                ProgressView(value: studio.level).tint(CrispStyle.button).accessibilityLabel("Microphone level")
             }
             if let error = studio.error { ErrorDetail(message: error) }
             if studio.phase == .ready {
@@ -248,7 +174,7 @@ private struct StudioCard: View {
         let playing = studio.playing == track
         return Button { studio.play(track) } label: {
             Label((playing ? "Stop " : "Play ") + track.rawValue, systemImage: playing ? "stop.fill" : "play.fill")
-                .foregroundStyle(playing ? Color.teal : .primary)
+                .foregroundStyle(playing ? CrispStyle.green : .primary)
         }
     }
 }

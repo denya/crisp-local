@@ -13,6 +13,7 @@ struct CrispSettings: View {
             }
             .formStyle(.grouped)
             .toggleStyle(.switch)
+            .tint(CrispStyle.button)
             .padding(14)
             if let message = controller.lastBanner {
                 Notice(text: message) { controller.lastBanner = nil }.padding(.horizontal)
@@ -23,28 +24,22 @@ struct CrispSettings: View {
 
     private var quality: some View {
         Form {
-            Section("Noise cancellation") {
-                LabeledContent("Suppression strength") {
-                    Slider(value: settings.attenuation, in: 20...100, step: 1)
-                        .accessibilityLabel("Suppression strength")
-                    Text("\(Int(controller.settings.attenuation)) dB").monospacedDigit().frame(width: 56)
-                }
-                Toggle(isOn: settings.focus) {
-                    Text("Voice Focus")
-                    Text("Keep nearby speech clear and reduce distant voices on your microphone.")
-                }
-                Toggle(isOn: settings.agc) {
-                    Text("Auto-Gain (AGC)")
-                    Text("Gently raise quiet speech on live DeepFilterNet3 routes.")
-                }
+            Section("Microphone") {
+                QuickMix(mix: settings.micMix, side: .mic, showStrength: true)
             }
-            Section("Compatibility") {
+            Section("Speaker") {
+                QuickMix(mix: settings.speakerMix, side: .speaker, showStrength: true)
+            }
+            Section("Noise Engine") {
                 Picker("Microphone backend", selection: settings.backend) {
-                    Text("DeepFilterNet3 (default)").tag(Backend.deepFilter)
-                    Text("Werman").tag(Backend.werman).disabled(!controller.engines.hasWerman)
+                    Text(controller.engines.hasNativeDF ? "DeepFilterNet3 (Native Rust · default)" : "DeepFilterNet3 (default)").tag(Backend.deepFilter)
+                    if controller.engines.hasSpeakerGate {
+                        Text("DeepFilterNet3 + My Voice Lock (Speaker Gate)").tag(Backend.speakerGate)
+                    }
+                    Text("Werman (Legacy)").tag(Backend.werman).disabled(!controller.engines.hasWerman)
                     if controller.engines.hasBVC { Text("Personal-Voice BVC").tag(Backend.bvc) }
                 }
-                Text("Legacy alternatives affect the live microphone only. The speaker and noise cancellation self-test use DeepFilterNet3.")
+                Text("My Voice Lock uses your CAMPPlus voiceprint to pass your voice cleanly while ducking other people talking nearby.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
@@ -67,7 +62,7 @@ struct CrispSettings: View {
                         if controller.installed(side) {
                             let available = side == .mic ? controller.snapshot.hasCrispMicAlias : controller.snapshot.hasCrispSpeakerAlias
                             if available {
-                                Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                                Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(CrispStyle.green)
                             } else {
                                 Button("Set Up") { controller.setup(side) }
                             }
@@ -120,7 +115,7 @@ struct CrispSettings: View {
                 }
                 asset("Target Accent Reference", paths: controller.references, key: \.target, empty: "Default (US English)")
                 asset("My Cloned Voice", paths: controller.voices, key: \.voice, empty: "Use recorded voice for tests")
-                    .disabled(controller.settings.mode != .v2)
+                    .disabled(controller.settings.mode != .cloneAccent)
                 LabeledContent("Voice Preservation") {
                     Slider(value: settings.preservation, in: 0...1, step: 0.01)
                         .accessibilityLabel("Voice Preservation")
@@ -139,7 +134,8 @@ struct CrispSettings: View {
         case "en-gb-daniel": "British English (Daniel)"
         case "en-au-karen": "Australian English (Karen)"
         case "en-ie-moira": "Irish English (Moira)"
-        case "denis_voice_ref": "Denis"
+        case "denis_voice_ref": "Denis (4.5s)"
+        case "denis_voice_ref_8s": "Denis (8s · Best)"
         default: URL(fileURLWithPath: path).lastPathComponent
         }
     }

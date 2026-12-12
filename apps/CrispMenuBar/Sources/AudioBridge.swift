@@ -10,6 +10,9 @@ final class AudioBridge: ObservableObject {
     @Published private(set) var bypass = false
     @Published private(set) var error: String?
     private var helper: Process?
+    private var controls: FileHandle?
+    private var mix: Mix?
+    private var sentMix: Mix?
     private var raw: AudioCapture?
     private var pipeline: Pipeline?
     private var appName: String?
@@ -30,7 +33,12 @@ final class AudioBridge: ObservableObject {
 
     var pid: pid_t? { helper?.processIdentifier }
 
-    func reconcile(_ next: Pipeline, enabled: Bool, needed: Bool, app: String?) {
+    func reconcile(_ next: Pipeline, enabled: Bool, needed: Bool, app: String?, mix: Mix? = nil) {
+        self.mix = mix
+        if spectrum.timestamp != .distantPast && -spectrum.timestamp.timeIntervalSinceNow > 1.65 {
+            spectrum.expire()
+        }
+        if !needed && appName == "Mic preview" { lastUse = .distantPast }
         appName = app
         desiredBypass = !enabled
         if needed { lastUse = Date() }
@@ -56,12 +64,29 @@ final class AudioBridge: ObservableObject {
             fail(lastLine.isEmpty ? "The audio engine did not start in time." : lastLine)
         } else {
             applySwitch()
+            applyMix()
             updateStatus()
         }
     }
 
+    private func applyMix() {
+        guard let mix, mix != sentMix, let controls, helper?.isRunning == true else { return }
+        // A single short atomic write. If the pipe is full, reconcile retries
+        // the latest complete state without blocking the main thread.
+        let data = Data((mix.json + "\n").utf8)
+        let count = data.withUnsafeBytes { Darwin.write(controls.fileDescriptor, $0.baseAddress!, data.count) }
+        if count == data.count { sentMix = mix }
+    }
+
     private func start(_ next: Pipeline) {
-        var command = next.command
+        var command = mix?.command(root: root, args: next.command.args) ?? next.command
+        let input = mix == nil ? nil : Pipe()
+        controls = input?.fileHandleForWriting
+        sentMix = mix
+        if let fd = controls?.fileDescriptor {
+            _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        }
         if desiredBypass { command.args.append("--bypass") }
         sentBypass = desiredBypass
         receivedMetric = false
@@ -72,7 +97,7 @@ final class AudioBridge: ObservableObject {
         let token = UUID()
         generation = token
         do {
-            helper = try command.start(root: root) { [weak self] line in
+            helper = try command.start(root: root, input: input) { [weak self] line in
                 guard let self, self.generation == token else { return }
                 self.receive(line)
             } onExit: { [weak self] code in
@@ -163,6 +188,7 @@ final class AudioBridge: ObservableObject {
         stopProcess(helper)
         helper = nil
         running = raw != nil
+        if !running { spectrum.expire() }
         error = message
         status = running ? "Bypass (Pass-through)" : "Couldn’t start audio"
         retry = Date().addingTimeInterval(5)
@@ -177,6 +203,7 @@ final class AudioBridge: ObservableObject {
             raw = nil
             spectrum.expire()
         }
+        controls = nil
         pipeline = nil
         receivedMetric = false
         if status != message { status = message }

@@ -10,20 +10,18 @@ final class CrispController: ObservableObject {
     @Published var settings: AudioSettings {
         didSet {
             guard settings != oldValue else { return }
-            do { try settings.save(prefsFile, devices: snapshot.devices) }
-            catch { lastBanner = error.localizedDescription }
-            if settings.micEnabled != oldValue.micEnabled || settings.speakerEnabled != oldValue.speakerEnabled ||
-                settings.autoDetect != oldValue.autoDetect {
-                reconcile()
-            } else {
-                // Sliders must not restart a live model for every intermediate value.
-                pendingSettings?.cancel()
-                pendingSettings = Task { [weak self] in
-                    do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-                    self?.pendingSettings = nil
-                    self?.reconcile()
-                }
+            pendingSettings?.cancel()
+            pendingSettings = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                self?.saveSettings()
             }
+            reconcile()
+        }
+    }
+    @Published var previewMic = false {
+        didSet {
+            guard previewMic != oldValue else { return }
+            if previewMic { reconcile() } else { tick() }
         }
     }
     @Published var lastBanner: String?
@@ -96,11 +94,17 @@ final class CrispController: ObservableObject {
     func installed(_ side: Side) -> Bool { side == .mic ? snapshot.hasBlackHole2ch : snapshot.hasBlackHole16ch }
     func onDisk(_ side: Side) -> Bool { side == .mic ? snapshot.hasBlackHole2chOnDisk : snapshot.hasBlackHole16chOnDisk }
 
+    private func saveSettings() {
+        pendingSettings = nil
+        do { try settings.save(prefsFile, devices: snapshot.devices) }
+        catch { lastBanner = error.localizedDescription }
+    }
+
     private func tick() {
         guard !sleeping, !quitting else { return }
         let current = CoreAudioMonitor.snapshot(excludingPIDs: Set([mic.pid, speaker.pid].compactMap { $0 }))
         if current != snapshot { snapshot = current }
-        if pendingSettings == nil { reconcile() }
+        reconcile()
     }
 
     private func reconcile() {
@@ -120,8 +124,11 @@ final class CrispController: ObservableObject {
             }
             let active = side == .mic ? snapshot.crispMicInUse : snapshot.crispSpeakerInUse
             let names = side == .mic ? snapshot.activeInputAppNames : snapshot.activeOutputAppNames
+            let preview = side == .mic && previewMic && !active
             bridge.reconcile(engines.pipeline(settings, side: side, device: device),
-                             enabled: settings.enabled(side), needed: active || !settings.autoDetect, app: names.first)
+                             enabled: settings.enabled(side), needed: active || preview || !settings.autoDetect,
+                             app: preview ? "Mic preview" : names.first,
+                             mix: engines.supportsMix(settings, side) ? settings.mix(side) : nil)
         }
     }
 
@@ -143,7 +150,7 @@ final class CrispController: ObservableObject {
     private func shutdown() {
         guard !quitting else { return }
         quitting = true
-        pendingSettings?.cancel()
+        if let pendingSettings { pendingSettings.cancel(); saveSettings() }
         pollTimer?.invalidate()
         studio.cancel()
         studio.stopPlayback()
@@ -180,9 +187,14 @@ final class CrispController: ObservableObject {
             for path in paths where !path.isEmpty && !result.contains(path) { result.append(path) }
             return result
         }
+        let demo8 = repoRoot + "/data/voiceink/demo/denis_voice_ref_8s.wav"
         let demo = repoRoot + "/data/voiceink/demo/denis_voice_ref.wav"
         references = files(["wav"], including: [settings.target])
-        voices = files([], including: [FileManager.default.fileExists(atPath: demo) ? demo : "", settings.voice])
+        voices = files([], including: [
+            FileManager.default.fileExists(atPath: demo8) ? demo8 : "",
+            FileManager.default.fileExists(atPath: demo) ? demo : "",
+            settings.voice
+        ])
         adapters = files(["pt", "safetensors"], including: [settings.lora])
     }
 

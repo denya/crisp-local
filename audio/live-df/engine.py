@@ -595,6 +595,10 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     frame_times_ms = np.empty(total_frames, dtype=np.float64)
     use_focus = not bool(getattr(args, "no_focus", False))
     agc = None if bool(getattr(args, "no_agc", False)) else AdaptiveAGC()
+    speaker_gate = None
+    if getattr(args, "speaker_gate", False):
+        from speaker_gate import NeuralSpeakerGate
+        speaker_gate = NeuralSpeakerGate(voiceprint_path=getattr(args, "voice_profile", None), sample_rate=SAMPLE_RATE)
     with DeepFilter3Stream(
         channels=channels,
         atten_lim_db=args.atten_lim,
@@ -608,8 +612,12 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             out_block, lsnr = df.process_interleaved_frame(block)
             if agc is not None:
                 out_block = agc.process(out_block, lsnr)
+            if speaker_gate is not None:
+                out_block = speaker_gate.process_frame(out_block, lsnr, sync=True)
             frame_times_ms[i] = (time.perf_counter() - t0) * 1000.0
             enhanced_padded[start : start + FRAME_LENGTH] = out_block
+    if speaker_gate is not None:
+        speaker_gate.close()
 
     # Compensate exact 30.0 ms (1440-sample) algorithmic delay so output aligns sample-accurately with input
     enhanced = enhanced_padded[ALGORITHMIC_DELAY_SAMPLES : ALGORITHMIC_DELAY_SAMPLES + n_samples]
@@ -799,6 +807,10 @@ def cmd_live(args: argparse.Namespace) -> int:
         bypass_flag = [bool(getattr(args, "bypass", False))]
         use_agc = not bool(getattr(args, "no_agc", False))
         agc = AdaptiveAGC() if use_agc else None
+        speaker_gate = None
+        if getattr(args, "speaker_gate", False):
+            from speaker_gate import NeuralSpeakerGate
+            speaker_gate = NeuralSpeakerGate(voiceprint_path=getattr(args, "voice_profile", None), sample_rate=SAMPLE_RATE)
         meter = SpectrumMeter(sr=SAMPLE_RATE, n_fft=FRAME_LENGTH, n_bands=16)
 
         def _handle_signal(_signum: int, _frame: object) -> None:
@@ -899,6 +911,8 @@ def cmd_live(args: argparse.Namespace) -> int:
                         enh_48k, lsnr = df.process_interleaved_frame(frame_48k)
                         if agc is not None:
                             enh_48k = agc.process(enh_48k, lsnr)
+                        if speaker_gate is not None:
+                            enh_48k = speaker_gate.process_frame(enh_48k, lsnr, sync=False)
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     np.clip(enh_48k, -1.0, 1.0, out=enh_48k)
                     out_chunk = out_resampler.process(enh_48k)
@@ -934,6 +948,8 @@ def cmd_live(args: argparse.Namespace) -> int:
                         last_status = now
 
         avg_ms = total_compute_ms / max(frames_done, 1)
+        if speaker_gate is not None:
+            speaker_gate.close()
         sys.stderr.write(
             f"\nStopped live DeepFilterNet3 ({frames_done} frames, mean {avg_ms:.2f} ms/10ms frame).\n"
         )
@@ -963,6 +979,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-focus", action="store_true", help="Disable near-field voice focus (pure DeepFilterNet3 + residual gate)")
     ap.add_argument("--no-agc", action="store_true", help="Disable adaptive speech-gated automatic gain control")
     ap.add_argument("--bypass", action="store_true", help="Start in clean pass-through bypass mode (toggle live via SIGUSR1/SIGUSR2)")
+    ap.add_argument("--speaker-gate", action="store_true", help="Enable Neural Speaker Gate (My Voice Lock via CAMPPlus voiceprint)")
+    ap.add_argument("--voice-profile", default=None, help="Path to 192-d speaker voiceprint .npy (default: denis_voiceprint.npy)")
     return ap
 
 

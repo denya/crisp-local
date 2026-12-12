@@ -41,6 +41,7 @@ extension/meet-authority.js
 sessions/
 data/
 runs/
+*.npy
 *.webm
 *.wav
 *.m4a

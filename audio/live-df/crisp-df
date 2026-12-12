@@ -1,6 +1,19 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+USE_GATE=0
+for arg in "$@"; do
+  case "$arg" in
+    --speaker-gate|--voice-profile) USE_GATE=1 ;;
+  esac
+done
+if [ "$USE_GATE" = "1" ]; then
+  ACCENT_PY="$ROOT/../live-accent/.venv/bin/python"
+  if [ -x "$ACCENT_PY" ]; then
+    export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
+    exec "$ACCENT_PY" "$ROOT/engine.py" "$@"
+  fi
+fi
 if [ -x "$ROOT/native/target/release/crisp-df-native" ]; then
   exec "$ROOT/native/target/release/crisp-df-native" "$@"
 fi
