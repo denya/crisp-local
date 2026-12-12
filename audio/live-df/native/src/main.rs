@@ -89,23 +89,21 @@ impl AdaptiveAgc {
             let desired = (self.target_rms / rms).clamp(self.min_gain, self.max_gain);
             let coeff = if desired < prev { 0.08 } else { 0.04 };
             self.gain = prev + coeff * (desired - prev);
-        } else if rms < 0.0005 {
-            self.gain = prev + 0.002 * (1.0 - prev);
+        } else if lsnr_db < 0.0 || rms < 0.0005 {
+            self.gain = prev + 0.005 * (1.0 - prev);
         }
         let delta = self.gain - prev;
-        let mut peak = 0.0f32;
+        // Continuous C1 soft-knee limiter above 0.85 (zero frame step discontinuity)
+        const KNEE: f32 = 0.85;
+        const HEADROOM: f32 = 0.13;
         for i in 0..FRAME_LEN {
             let v = buf[i] * (prev + delta * self.ramp[i]);
-            buf[i] = v;
             let a = v.abs();
-            if a > peak {
-                peak = a;
-            }
-        }
-        if peak > 0.85 {
-            for x in buf.iter_mut() {
-                *x = 0.95 * (*x / 0.95).tanh();
-            }
+            buf[i] = if a > KNEE {
+                v.signum() * (KNEE + HEADROOM * ((a - KNEE) / HEADROOM).tanh())
+            } else {
+                v
+            };
         }
     }
 }
@@ -533,8 +531,8 @@ impl StreamingResampler {
         let mut pos = self.phase;
         while pos < n_new_f {
             let shifted = pos + 1.0;
-            let idx = shifted.floor() as usize;
-            let t = (shifted - (idx as f64)) as f32;
+            let idx = (shifted.floor() as usize).min(n_new);
+            let t = ((shifted - (idx as f64)) as f32).clamp(0.0, 1.0);
             let p0 = self.scratch[idx - 1];
             let p1 = self.scratch[idx];
             let p2 = self.scratch[idx + 1];
@@ -661,6 +659,8 @@ fn find_assets(lib_override: Option<&Path>, model_override: Option<&Path>) -> (O
             for rel in [
                 ".cache/native/libdeepfilter.dylib",
                 "libdeepfilter.dylib",
+                ".venv/lib/python3.14/site-packages/deepfilternet_slim/_native/libdeepfilter.dylib",
+                ".venv/lib/python3.13/site-packages/deepfilternet_slim/_native/libdeepfilter.dylib",
                 ".venv/lib/python3.12/site-packages/deepfilternet_slim/_native/libdeepfilter.dylib",
                 ".venv/lib/python3.11/site-packages/deepfilternet_slim/_native/libdeepfilter.dylib",
             ] {
@@ -678,6 +678,8 @@ fn find_assets(lib_override: Option<&Path>, model_override: Option<&Path>) -> (O
             for rel in [
                 ".cache/native/DeepFilterNet3_onnx.tar.gz",
                 "DeepFilterNet3_onnx.tar.gz",
+                ".venv/lib/python3.14/site-packages/deepfilternet_slim/_models/DeepFilterNet3_onnx.tar.gz",
+                ".venv/lib/python3.13/site-packages/deepfilternet_slim/_models/DeepFilterNet3_onnx.tar.gz",
                 ".venv/lib/python3.12/site-packages/deepfilternet_slim/_models/DeepFilterNet3_onnx.tar.gz",
                 ".venv/lib/python3.11/site-packages/deepfilternet_slim/_models/DeepFilterNet3_onnx.tar.gz",
             ] {
@@ -1138,6 +1140,7 @@ fn is_speaker_path(name: &str) -> bool {
 }
 
 fn cmd_live(args: &Args) -> Result<ExitCode, String> {
+    install_bypass_signals(args.bypass);
     let (Some(lib_path), Some(model_path)) =
         find_assets(args.lib_path.as_deref(), args.model_path.as_deref())
     else {
@@ -1321,7 +1324,7 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let use_agc = !args.no_agc;
     let mut agc = if use_agc { Some(AdaptiveAgc::new()) } else { None };
     let meter = SpectrumMeter16::new();
-    install_bypass_signals(args.bypass);
+    let mut prev_bypass = args.bypass;
     let min_in_pop = ((in_sr as usize) / 200).max(64); // wake every ~5 ms
     // Active clock-drift caps prevent +100-200 ms latency creep across 60-90 min calls
     let in_trim_high = ((in_sr as usize) * if is_bt { 90 } else { 45 }) / 1000;
@@ -1354,15 +1357,35 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
             let t0 = Instant::now();
             let is_bypass = BYPASS_FLAG.load(Ordering::Relaxed);
             let lsnr = if is_bypass {
-                frame_out.copy_from_slice(&frame_in);
+                if !prev_bypass {
+                    // 10 ms linear crossfade from DF3 to raw audio (zero click)
+                    let mut tmp = [0.0f32; FRAME_LEN];
+                    let _ = df.process_mono(&frame_in, &mut tmp, 0);
+                    let denom = (FRAME_LEN - 1) as f32;
+                    for i in 0..FRAME_LEN {
+                        let w = (i as f32) / denom;
+                        frame_out[i] = tmp[i] * (1.0 - w) + frame_in[i] * w;
+                    }
+                } else {
+                    frame_out.copy_from_slice(&frame_in);
+                }
                 0.0
             } else {
                 let l = df.process_mono(&frame_in, &mut frame_out, 0);
                 if let Some(ref mut a) = agc {
                     a.apply(&mut frame_out, l);
                 }
+                if prev_bypass {
+                    // 10 ms linear crossfade from raw audio into DF3 (zero click)
+                    let denom = (FRAME_LEN - 1) as f32;
+                    for i in 0..FRAME_LEN {
+                        let w = (i as f32) / denom;
+                        frame_out[i] = frame_in[i] * (1.0 - w) + frame_out[i] * w;
+                    }
+                }
                 l
             };
+            prev_bypass = is_bypass;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             out_resampler.process(&frame_out, &mut resampled_out);

@@ -18,7 +18,7 @@ Point any coding agent (**Claude Code**, **Codex**, **Antigravity**, **Cursor**,
 
 ```text
 Clone https://github.com/denya/crisp-local into a local folder and install it on this Mac following the "Agent Installation Runbook" in README.md.
-Install missing CLI prerequisites (Node 22+, uv, ffmpeg), build all native helpers and Crisp.app, set up DeepFilterNet3 (and optional live accent), register the Chrome/Aside native messaging bridge, run the verification tests, launch Crisp.app, and guide me through driver setup, loading the unpacked extension and selecting Crisp Microphone / Crisp Speaker in my call app.
+Install missing CLI prerequisites (Node 22+, uv, ffmpeg, rust), build all native helpers and Crisp.app, set up DeepFilterNet3 (and optional live accent), register the Chrome/Aside native messaging bridge, run the verification tests, launch Crisp.app, and guide me through driver setup, loading the unpacked extension and selecting Crisp Microphone / Crisp Speaker in my call app.
 ```
 
 ### Agent Installation Runbook (Deterministic Steps)
@@ -28,8 +28,8 @@ Install missing CLI prerequisites (Node 22+, uv, ffmpeg), build all native helpe
 
 #### 1. Prerequisites
 ```bash
-# Core toolchain
-brew install ffmpeg uv node@22
+# Core toolchain (rust compiles the native 0.67 ms/frame Rust DeepFilterNet3 engine)
+brew install ffmpeg uv node@22 rust
 
 # Build and test the native driver locally without installing it
 make -C audio/driver test

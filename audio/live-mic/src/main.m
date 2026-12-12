@@ -203,7 +203,8 @@ static int listing(void) {
       @"inputSupported" : @(inOk),
       @"physicalInput48k" : @(inOk),
       @"virtualSinkCandidate" : @(
-          [text(id, kAudioDevicePropertyDeviceUID) isEqual:@"BlackHole2ch_UID"])
+          [text(id, kAudioDevicePropertyDeviceUID) isEqual:@"BlackHole2ch_UID"] ||
+          [text(id, kAudioDevicePropertyDeviceUID) isEqual:@"app.crisp-local.driver.mic-sink"])
     }];
   }
   NSData *j = [NSJSONSerialization dataWithJSONObject:all

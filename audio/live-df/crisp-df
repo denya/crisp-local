@@ -9,10 +9,12 @@ for arg in "$@"; do
 done
 if [ "$USE_GATE" = "1" ]; then
   ACCENT_PY="$ROOT/../live-accent/.venv/bin/python"
-  if [ -x "$ACCENT_PY" ]; then
-    export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
-    exec "$ACCENT_PY" "$ROOT/engine.py" "$@"
+  if [ ! -x "$ACCENT_PY" ]; then
+    echo "Error: Neural Speaker Gate requires audio/live-accent/.venv. Run: ./audio/live-accent/setup.sh" >&2
+    exit 1
   fi
+  export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
+  exec "$ACCENT_PY" "$ROOT/engine.py" "$@"
 fi
 if [ -x "$ROOT/native/target/release/crisp-df-native" ]; then
   exec "$ROOT/native/target/release/crisp-df-native" "$@"

@@ -76,3 +76,14 @@ Redesigned the macOS SwiftUI menu bar app ([`apps/CrispMenuBar/`](apps/CrispMenu
 - **Benchmark exit-code & state fixes:** reset `_caller_style` / `_caller_active_blocks` after MPS kernel warm-up; stopped `--benchmark` from exiting non-zero when `p95` exceeded `block_ms` despite valid audio output.
 - **Self-test pipe deadlock fix:** eliminated nested stdout/stderr pipe deadlocks in `audio/test-record.py` and moved capture into native AVFoundation in `Studio.swift`.
 - **Speaker route focus detection:** updated both Rust and Python DF3 engines to detect `"Crisp Speaker"` in addition to `"BlackHole 16ch"` so incoming multi-caller speech never gets near-field ducked.
+
+---
+
+## 7. Independent Code Audit Hardening
+
+Follow-up fixes from a full commit-by-commit audit before release:
+
+- **CoreAudio HAL spec compliance (`CrispVirtualAudio.c`, `install.sh`):** raised `kAudioDevicePropertyZeroTimeStampPeriod` to `16384` frames (Apple SDK minimum `>= 10923`), exposed `kAudioDevicePropertySafetyOffset = 64` frames, dynamically scaled the stale-write silence guard for low-rate/large-buffer IO (`16 kHz × 4096`), hardened `install.sh` rollback traps across `EXIT INT TERM HUP`, and fixed bundle permissions (`a+rX,go-w`).
+- **Live accent startup & GUI robustness (`live-accent/engine.py`, `clone_accent.py`):** removed stale `args.convert_style` reference, implemented `_resolve_device` directly in `clone_accent.py`, wrapped `ParakeetClient` in `try/finally` with captured startup stderr, replaced bare `ffmpeg` with `/usr/bin/afconvert` (works under macOS GUI `PATH`), moved resampling out of the PortAudio callback thread, and made `HF_HUB_OFFLINE` conditional on local cache presence.
+- **Rust & Python DF3 DSP polish (`live-df/native`, `live-df/engine.py`, `speaker_gate.py`, `crisp-df`):** registered `SIGUSR1`/`SIGUSR2` before model warmup, enabled `ctrlc` `termination` feature for clean `SIGTERM` shutdown, replaced discontinuous AGC `tanh` switch with a continuous C¹ soft-knee limiter + silence decay, added 10 ms bypass crossfade, clamped resampler index against IEEE-754 ULP edge cases, locked `NeuralSpeakerGate` shared state, added `deepfilternet-slim==0.1.0` to `live-accent/setup.sh`, and made `crisp-df --speaker-gate` fail explicitly with a setup hint when the gate venv is missing.
+- **`Crisp.app` lifecycle & UX polish (`apps/CrispMenuBar/`):** auto-removes stale persistent BlackHole aliases when `CrispVirtualAudio.driver` is installed, debounces `reconcile()` during Noise Reduction slider drags (preventing live process restarts), clears legacy hidden EQ/gate flags on load, terminates child process groups synchronously on Quit, disables irrelevant accent controls in cloned-voice mode, and uses host `uname -m` + `plutil` escaping in `build.sh`.

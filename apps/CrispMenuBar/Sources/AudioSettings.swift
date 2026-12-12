@@ -128,6 +128,19 @@ struct AudioSettings: Codable, Equatable {
         s.speakerUID = (dict["speaker"] as? [String: Any])?["uid"] as? String ?? "auto"
         s.attenuation = min(100, max(20, s.attenuation))
         s.preservation = min(1, max(0, s.preservation))
+        // Clear legacy hidden EQ/gate flags so upgraded configs always run on native Rust DF3.
+        if s.inputMix != nil {
+            s.inputMix?.gate = false
+            s.inputMix?.bass = 0
+            s.inputMix?.mid = 0
+            s.inputMix?.treble = 0
+        }
+        if s.outputMix != nil {
+            s.outputMix?.gate = false
+            s.outputMix?.bass = 0
+            s.outputMix?.mid = 0
+            s.outputMix?.treble = 0
+        }
         return s
     }
 
@@ -199,7 +212,9 @@ struct Engines {
     let root: String
     let df, accent: Engine
     var supportsMix: Bool {
-        df.signalBypass && df.gainOff && FileManager.default.isReadableFile(atPath: Mix.adapter(root))
+        df.signalBypass && df.gainOff
+            && FileManager.default.isReadableFile(atPath: Mix.adapter(root))
+            && FileManager.default.isExecutableFile(atPath: root + "/audio/live-df/.venv/bin/python")
     }
 
     func supportsMix(_ s: AudioSettings, _ side: Side) -> Bool {

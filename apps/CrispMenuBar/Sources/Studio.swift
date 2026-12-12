@@ -47,9 +47,14 @@ final class Studio: ObservableObject {
             error = "Install the local audio environment with audio/live-df/setup.sh."
             return
         }
+        let engines = Engines(root: root)
         var args = ["-u", audio + "/test-record.py", "--in-device", device.name, "--seconds", "8",
                     "--mode", "deepfilter3", "--out-dir", folder.path, "--atten-lim", String(Int(settings.micMix.strength))]
         if !settings.micMix.focus { args.append("--no-focus") }
+        if !settings.micMix.agc { args.append("--no-agc") }
+        if settings.backend == .speakerGate && engines.hasSpeakerGate {
+            args += ["--speaker-gate", "--voice-profile", engines.voiceprintPath]
+        }
         run(Command(path: python, args: args), root: root)
     }
 
@@ -100,6 +105,9 @@ final class Studio: ObservableObject {
                 let args = ["--benchmark", "--input", original, "--output", processed]
                 launch(settings.micMix.command(root: root, args: args), root: root)
             } else {
+                if settings.backend == .werman || settings.backend == .bvc {
+                    receive("PROGRESS:Testing with DeepFilterNet3 (offline preview)")
+                }
                 var args = ["--benchmark", "--atten-lim", String(Int(settings.micMix.strength)),
                             "--input", original, "--output", processed]
                 if !settings.micMix.focus { args.append("--no-focus") }

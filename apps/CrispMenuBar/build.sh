@@ -140,13 +140,14 @@ if __name__ == "__main__":
 PY
 valid_python "$APP/Contents/Resources/live_controls.py"
 
-echo "Compiling Crisp.app (arm64 SwiftUI + CoreAudio)..."
+ARCH=$(uname -m)
+echo "Compiling Crisp.app (${ARCH} SwiftUI + CoreAudio)..."
 mkdir -p /tmp/crisp-swift-cache
 make -s -C "$ROOT/audio/live-mic" .build/crisp-mic-alias
 "$ROOT/audio/live-speaker/speaker-alias" build
 swiftc -O -warnings-as-errors -parse-as-library \
   -module-cache-path /tmp/crisp-swift-cache \
-  -target arm64-apple-macosx14.2 \
+  -target "${ARCH}-apple-macosx14.2" \
   -framework AppKit \
   -framework SwiftUI \
   -framework CoreAudio \
@@ -157,7 +158,7 @@ swiftc -O -warnings-as-errors -parse-as-library \
   "$DIR"/Sources/*.swift \
   -o "$BIN"
 
-cat > "$APP/Contents/Info.plist" <<EOF
+cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -175,11 +176,12 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Crisp opens Terminal to install the Crisp Audio Driver when you click Install in Settings.</string>
   <key>NSMicrophoneUsageDescription</key><string>Crisp Local processes your selected physical microphone locally on this Mac to remove background noise for your virtual Crisp Microphone.</string>
-  <key>CrispRepoRoot</key><string>$ROOT</string>
+  <key>CrispRepoRoot</key><string></string>
 </dict>
 </plist>
 EOF
 
+plutil -replace CrispRepoRoot -string "$ROOT" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 codesign --force --deep --sign - "$APP"
 codesign --verify --strict "$APP"

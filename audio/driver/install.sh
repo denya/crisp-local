@@ -10,16 +10,17 @@ sudo -v
 sudo mkdir -p "$hal"
 stage=$(sudo mktemp -d "$hal/.crisp.XXXXXXXX")
 cleanup() {
+    trap - EXIT INT TERM HUP
     # The staging directory is root-only. Preserve the old bundle on interruption.
     if [ ! -e "$hal/$bundle" ] && sudo test -e "$stage/previous"; then
         sudo mv "$stage/previous" "$hal/$bundle" || return 1
     fi
     sudo rm -rf "$stage"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM HUP
 sudo ditto ".build/$bundle" "$stage/$bundle"
 sudo chown -R root:wheel "$stage/$bundle"
-sudo chmod -R 755 "$stage/$bundle"
+sudo chmod -R a+rX,go-w "$stage/$bundle"
 sudo codesign --verify --strict --deep "$stage/$bundle"
 if [ -e "$hal/$bundle" ]; then
     sudo mv "$hal/$bundle" "$stage/previous"

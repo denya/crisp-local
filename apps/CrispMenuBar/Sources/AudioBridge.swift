@@ -194,10 +194,10 @@ final class AudioBridge: ObservableObject {
         retry = Date().addingTimeInterval(5)
     }
 
-    func stop(_ message: String) {
+    func stop(_ message: String, sync: Bool = false) {
         if helper != nil || raw != nil {
             generation = UUID()
-            stopProcess(helper)
+            if sync { stopProcessSync(helper) } else { stopProcess(helper) }
             helper = nil
             raw?.stop()
             raw = nil

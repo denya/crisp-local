@@ -21,7 +21,7 @@ typedef AudioServerPlugInIOCycleInfo Cycle;
 enum {
     Plugin = kAudioObjectPlugInObject, Mic, Sink, Speaker, Tap,
     MicStream, SinkStream, SpeakerStream, TapStream, Volume, Mute,
-    RingFrames = 65536, Period = 512, RateCount = 5
+    RingFrames = 65536, Period = 16384, DefaultFrames = 512, SafetyFrames = 64, RateCount = 5
 };
 static const UInt32 rates[RateCount] = {16000, 24000, 44100, 48000, 96000};
 static const ID devices[] = {Mic, Sink, Speaker, Tap};
@@ -116,7 +116,7 @@ static OSStatus initialize(Driver self, AudioServerPlugInHostRef h) {
     for (ID d = Mic; d <= Tap; ++d) {
         endpoints[d].active = 1;
         endpoints[d].rate = 48000;
-        endpoints[d].frames = Period;
+        endpoints[d].frames = DefaultFrames;
         endpoints[d].seed = 1;
     }
     return noErr;
@@ -229,7 +229,7 @@ static OSStatus property(Driver self, ID id, const Address *a, UInt32 qsize, con
             case kAudioDevicePropertyIsHidden: UINT(0);
             case kAudioDevicePropertyDeviceCanBeDefaultDevice: UINT(global || direction);
             case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: UINT(0);
-            case kAudioDevicePropertySafetyOffset:
+            case kAudioDevicePropertySafetyOffset: UINT(SafetyFrames);
             case kAudioDevicePropertyLatency: UINT(0);
             case kAudioDevicePropertyZeroTimeStampPeriod: UINT(Period);
             case kAudioDevicePropertyBufferFrameSize: UINT(endpoints[d].frames);
@@ -480,8 +480,13 @@ static OSStatus process(Driver s, ID d, ID stream, UInt32 clientID UNUSED, UInt3
         Endpoint *writer = &endpoints[peer(d)];
         UInt64 last = b->lastWriteTicks;
         SInt64 end = b->lastWriteSampleTime;
-        if (!writer->users || !writer->active || writer->rate != endpoints[d].rate ||
-            !last || mach_absolute_time() - last > ticksPerSecond / 10 ||
+        UInt32 wrRate = writer->rate;
+        UInt32 wrFrames = writer->frames;
+        Float64 minStale = ticksPerSecond / 10.0;
+        Float64 scaledStale = wrRate ? ((Float64)wrFrames * 4.0 / (Float64)wrRate) * ticksPerSecond : minStale;
+        UInt64 staleTicks = (UInt64)(scaledStale > minStale ? scaledStale : minStale);
+        if (!writer->users || !writer->active || wrRate != endpoints[d].rate ||
+            !last || mach_absolute_time() - last > staleTicks ||
             first - end > RingFrames / 2 || end - first > RingFrames / 2) return noErr;
         for (UInt32 i = 0; i < count; ++i) {
             UInt64 index = (UInt64)(first + i);

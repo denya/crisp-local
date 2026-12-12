@@ -68,6 +68,7 @@ struct CrispPopoverView: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(controller.previewMic ? "Stop mic preview" : "Start mic preview")
                 .help(controller.previewMic ? "Stop live mic monitor" : "Monitor live mic spectrum without a call")
                 Button(action: controller.showSettings) {
                     Image(systemName: "gearshape")

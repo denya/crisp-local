@@ -62,8 +62,13 @@ class NeuralSpeakerGate:
         self._load_model()
 
     def _load_model(self) -> None:
+        if not ACCENT_VENDOR.is_dir():
+            raise RuntimeError(
+                f"Neural Speaker Gate requires Seed-VC CAMPPlus assets at {ACCENT_VENDOR}. Run ./audio/live-accent/setup.sh first."
+            )
         os.environ.setdefault("HF_HOME", str(ACCENT_CACHE))
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        if (ACCENT_VENDOR / "checkpoints" / "models--funasr--campplus").is_dir():
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
         if str(ACCENT_VENDOR) not in sys.path:
             sys.path.insert(0, str(ACCENT_VENDOR))
         import torch
@@ -101,17 +106,18 @@ class NeuralSpeakerGate:
         return float(np.dot(self.voiceprint, emb))
 
     def _update_target_from_sim(self, sim: float) -> None:
-        self.last_similarity = sim
-        if sim >= self.open_threshold:
-            self._hold_frames = 35  # 350 ms hold keeps owner cadence smooth without bleeding into foreign speaker
-            self._target_gain = 1.0
-        elif self._hold_frames > 0:
-            self._target_gain = 1.0
-        elif sim <= self.close_threshold:
-            self._target_gain = self.floor_gain
-        else:
-            frac = (sim - self.close_threshold) / max(1e-4, self.open_threshold - self.close_threshold)
-            self._target_gain = self.floor_gain + (1.0 - self.floor_gain) * (frac * frac)
+        with self._lock:
+            self.last_similarity = sim
+            if sim >= self.open_threshold:
+                self._hold_frames = 35  # 350 ms hold keeps owner cadence smooth without bleeding into foreign speaker
+                self._target_gain = 1.0
+            elif self._hold_frames > 0:
+                self._target_gain = 1.0
+            elif sim <= self.close_threshold:
+                self._target_gain = self.floor_gain
+            else:
+                frac = (sim - self.close_threshold) / max(1e-4, self.open_threshold - self.close_threshold)
+                self._target_gain = self.floor_gain + (1.0 - self.floor_gain) * (frac * frac)
 
     def process_frame(self, frame_48k: np.ndarray, lsnr_db: float, sync: bool = False) -> np.ndarray:
         """Apply speaker gate to a (480, ch) frame. Use sync=True in offline benchmarks."""
@@ -120,18 +126,25 @@ class NeuralSpeakerGate:
         self._ring[:-n] = self._ring[n:]
         self._ring[-n:] = mono
 
-        if self._hold_frames > 0:
-            self._hold_frames -= 1
+        with self._lock:
+            if self._hold_frames > 0:
+                self._hold_frames -= 1
+            tgt = self._target_gain
+            is_closed = tgt < 0.5
 
         self._frames_since_eval += 1
         rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
-        win_rms = float(np.sqrt(np.mean(self._ring * self._ring) + 1e-12))
+        # When gate is closed, evaluate the most recent 0.55s tail so owner's first words open 2x faster
+        eval_slice = self._ring[-int(self.sr * 0.55) :] if is_closed else self._ring
+        win_rms = float(np.sqrt(np.mean(eval_slice * eval_slice) + 1e-12))
         if self._frames_since_eval >= self._eval_interval_frames and lsnr_db >= 0.0 and rms >= 0.004 and win_rms >= 0.008:
             self._frames_since_eval = 0
-            snap = self._ring.copy()
+            snap = eval_slice.copy()
             if sync:
                 sim = self.score_window(snap)
                 self._update_target_from_sim(sim)
+                with self._lock:
+                    tgt = self._target_gain
             else:
                 with self._lock:
                     self._pending_audio = snap
@@ -141,7 +154,6 @@ class NeuralSpeakerGate:
                     t.start()
 
         prev = self._cur_gain
-        tgt = self._target_gain
         coeff = 0.35 if tgt > prev else 0.12
         nxt = prev + coeff * (tgt - prev)
         self._cur_gain = nxt

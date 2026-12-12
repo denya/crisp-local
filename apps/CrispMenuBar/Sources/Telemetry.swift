@@ -202,8 +202,25 @@ struct Command: Equatable {
 
 func stopProcess(_ process: Process?) {
     guard let process, process.isRunning else { return }
-    process.terminate()
+    let pid = process.processIdentifier
+    if getpgid(pid) == pid { kill(-pid, SIGTERM) } else { process.terminate() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        if process.isRunning {
+            if getpgid(pid) == pid { kill(-pid, SIGKILL) } else { kill(pid, SIGKILL) }
+        }
+    }
+}
+
+func stopProcessSync(_ process: Process?, timeout: TimeInterval = 0.35) {
+    guard let process, process.isRunning else { return }
+    let pid = process.processIdentifier
+    let isGroupLeader = getpgid(pid) == pid
+    if isGroupLeader { kill(-pid, SIGTERM) } else { process.terminate() }
+    let deadline = Date().addingTimeInterval(timeout)
+    while process.isRunning && Date() < deadline {
+        usleep(10_000)
+    }
+    if process.isRunning {
+        if isGroupLeader { kill(-pid, SIGKILL) } else { kill(pid, SIGKILL) }
     }
 }

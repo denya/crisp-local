@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,7 +14,22 @@ final class CrispController: ObservableObject {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 self?.saveSettings()
             }
-            reconcile()
+            var sliderOnlyCheck = oldValue
+            sliderOnlyCheck.micMix.strength = settings.micMix.strength
+            sliderOnlyCheck.speakerMix.strength = settings.speakerMix.strength
+            sliderOnlyCheck.attenuation = settings.attenuation
+            sliderOnlyCheck.preservation = settings.preservation
+            pendingReconcile?.cancel()
+            if sliderOnlyCheck == settings {
+                pendingReconcile = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    self?.pendingReconcile = nil
+                    self?.reconcile()
+                }
+            } else {
+                pendingReconcile = nil
+                reconcile()
+            }
         }
     }
     @Published var previewMic = false {
@@ -36,10 +50,13 @@ final class CrispController: ObservableObject {
     private var pollTimer: Timer?
     private var settingsWindow: NSWindow?
     private var pendingSettings: Task<Void, Never>?
+    private var pendingReconcile: Task<Void, Never>?
     private var sleeping = false
     private var quitting = false
     private var ensuring = Set<Side>()
     private var nextEnsure: [Side: Date] = [:]
+    private var removingAliases = Set<Side>()
+    private var nextRemoveAlias: [Side: Date] = [:]
     private var repoRoot: String { engines.root }
 
     init() {
@@ -115,7 +132,11 @@ final class CrispController: ObservableObject {
                 bridge.stop(onDisk(side) ? "Restart Mac to finish setup" : "Set up in Settings")
                 continue
             }
-            if !snapshot.hasCrispDriver && !(side == .mic ? snapshot.hasCrispMicAlias : snapshot.hasCrispSpeakerAlias) {
+            if snapshot.hasCrispDriver {
+                if side == .mic ? snapshot.hasCrispMicAlias : snapshot.hasCrispSpeakerAlias {
+                    removeAlias(side)
+                }
+            } else if !(side == .mic ? snapshot.hasCrispMicAlias : snapshot.hasCrispSpeakerAlias) {
                 ensureAlias(side)
             }
             guard let device = resolved(side) else {
@@ -147,22 +168,47 @@ final class CrispController: ObservableObject {
         }
     }
 
+    private func removeAlias(_ side: Side, sync: Bool = false) {
+        let toolPath = repoRoot + "/audio/" + side.aliasTool
+        guard FileManager.default.isExecutableFile(atPath: toolPath) else { return }
+        if sync {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: toolPath)
+            process.arguments = ["remove"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            if (try? process.run()) != nil { process.waitUntilExit() }
+            return
+        }
+        guard !removingAliases.contains(side), Date() >= nextRemoveAlias[side, default: .distantPast] else { return }
+        removingAliases.insert(side)
+        nextRemoveAlias[side] = Date().addingTimeInterval(6)
+        let command = Command(path: toolPath, args: ["remove"])
+        do {
+            _ = try command.start(root: repoRoot) { _ in } onExit: { [weak self] _ in
+                self?.removingAliases.remove(side)
+            }
+        } catch {
+            removingAliases.remove(side)
+        }
+    }
+
     private func shutdown() {
         guard !quitting else { return }
         quitting = true
+        pendingReconcile?.cancel()
+        pendingReconcile = nil
         if let pendingSettings { pendingSettings.cancel(); saveSettings() }
         pollTimer?.invalidate()
         studio.cancel()
         studio.stopPlayback()
-        mic.stop("Off")
-        speaker.stop("Off")
-        guard !snapshot.hasCrispDriver else { return }
+        mic.stop("Off", sync: true)
+        speaker.stop("Off", sync: true)
         for side in Side.allCases {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: repoRoot + "/audio/" + side.aliasTool)
-            process.arguments = ["remove"]
-            process.standardOutput = FileHandle.nullDevice
-            try? process.run()
+            let hasAlias = side == .mic ? snapshot.hasCrispMicAlias : snapshot.hasCrispSpeakerAlias
+            if !snapshot.hasCrispDriver || hasAlias {
+                removeAlias(side, sync: true)
+            }
         }
     }
 
@@ -232,6 +278,9 @@ final class CrispController: ObservableObject {
             lastBanner = "Missing installer at " + path
             return
         }
+        for side in Side.allCases {
+            removeAlias(side, sync: true)
+        }
         let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
                           .replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
@@ -247,83 +296,5 @@ final class CrispController: ObservableObject {
 
     func record() {
         studio.record(root: repoRoot, settings: settings, device: resolved(.mic), directory: crispLocalDir)
-    }
-
-    private func derivedExtensionOriginURL() -> String? {
-        let extPath = URL(fileURLWithPath: "\(repoRoot)/extension").resolvingSymlinksInPath().path
-        guard let data = extPath.data(using: .utf8) else { return nil }
-        let digest = SHA256.hash(data: data)
-        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-        let letters = Array("abcdefghijklmnop")
-        let extID = String(hex.compactMap { ch -> Character? in
-            guard let v = Int(String(ch), radix: 16) else { return nil }
-            return letters[v]
-        })
-        guard extID.count == 32 else { return nil }
-        return "chrome-extension://\(extID)/options.html"
-    }
-
-    private func resolveDashboardTarget() -> (appPath: String, execPath: String, url: String) {
-        let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let fallbackURL = derivedExtensionOriginURL() ?? ""
-        let candidates: [(appPath: String, execRel: String, manifestRel: String)] = [
-            ("/Applications/Aside.app", "Contents/MacOS/Aside", "Aside/NativeMessagingHosts/app.crisp_local.bridge.json"),
-            ("/Applications/Google Chrome.app", "Contents/MacOS/Google Chrome", "Google/Chrome/NativeMessagingHosts/app.crisp_local.bridge.json")
-        ]
-
-        func originURL(from manifestRel: String) -> String? {
-            let manifestURL = appSupport.appendingPathComponent(manifestRel)
-            guard let data = try? Data(contentsOf: manifestURL),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let origins = dict["allowed_origins"] as? [String],
-                  let origin = origins.first,
-                  origin.hasPrefix("chrome-extension://"),
-                  origin.hasSuffix("/") else { return nil }
-            return origin + "options.html"
-        }
-
-        // Prefer a browser that is installed and hosts the native messaging manifest
-        for c in candidates {
-            let execPath = "\(c.appPath)/\(c.execRel)"
-            if fm.isExecutableFile(atPath: execPath), let url = originURL(from: c.manifestRel) {
-                return (c.appPath, execPath, url)
-            }
-        }
-        // Otherwise pick the first installed Chromium browser with fallback ID
-        for c in candidates {
-            let execPath = "\(c.appPath)/\(c.execRel)"
-            if fm.isExecutableFile(atPath: execPath) {
-                return (c.appPath, execPath, fallbackURL)
-            }
-        }
-        return ("", "", fallbackURL)
-    }
-
-    func openRecordingsDashboard() {
-        let target = resolveDashboardTarget()
-        guard !target.execPath.isEmpty else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(target.url, forType: .string)
-            lastBanner = "Copied Recordings URL — paste into Aside or Chrome."
-            return
-        }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: target.execPath)
-        proc.arguments = [target.url]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            // Bring browser window to front
-            let appURL = URL(fileURLWithPath: target.appPath)
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
-        } catch {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(target.url, forType: .string)
-            lastBanner = "Copied Recordings URL — paste into Aside or Chrome."
-        }
     }
 }

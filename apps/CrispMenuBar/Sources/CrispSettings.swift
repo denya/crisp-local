@@ -39,8 +39,13 @@ struct CrispSettings: View {
                     Text("Werman (Legacy)").tag(Backend.werman).disabled(!controller.engines.hasWerman)
                     if controller.engines.hasBVC { Text("Personal-Voice BVC").tag(Backend.bvc) }
                 }
-                Text("My Voice Lock uses your CAMPPlus voiceprint to pass your voice cleanly while ducking other people talking nearby.")
-                    .font(.callout).foregroundStyle(.secondary)
+                if controller.engines.hasSpeakerGate {
+                    Text("My Voice Lock uses your CAMPPlus voiceprint to pass your voice cleanly while ducking other people talking nearby.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("To enable My Voice Lock, enroll your voice first: audio/live-accent/.venv/bin/python audio/live-df/enroll_voice.py --input my_voice.wav")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -121,7 +126,9 @@ struct CrispSettings: View {
                     Text(controller.settings.preservation, format: .percent.precision(.fractionLength(0)))
                         .monospacedDigit().frame(width: 45)
                 }
+                .disabled(controller.settings.mode == .cloneAccent)
                 asset("LoRA adapter", paths: controller.adapters, key: \.lora, empty: "None")
+                    .disabled(controller.settings.mode == .cloneAccent)
             }
         }
     }

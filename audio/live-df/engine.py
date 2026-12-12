@@ -252,18 +252,21 @@ class AdaptiveAGC:
         prev = self.gain
         if lsnr_db >= 1.5 and rms >= 0.0015:
             desired = max(self.min_gain, min(self.max_gain, self.target_rms / rms))
-            coeff = 0.08 if desired < prev else 0.04  # faster ducking on loud peaks, smooth lift on quiet speech
+            coeff = 0.08 if desired < prev else 0.04
             self.gain = prev + coeff * (desired - prev)
-        elif rms < 0.0005:
-            # Gentle decay toward 1.0 during extended silence so idle floor never drifts up
-            self.gain = prev + 0.002 * (1.0 - prev)
+        elif lsnr_db < 0.0 or rms < 0.0005:
+            # Gentle decay toward 1.0 during non-speech / silence so noise floor never drifts up
+            self.gain = prev + 0.005 * (1.0 - prev)
         g = prev + (self.gain - prev) * self._ramp
         out = block * g
-        # Soft brickwall limiter above 0.85 prevents hard digital clipping
-        peak = float(np.max(np.abs(out)))
-        if peak > 0.85:
-            out = (0.95 * np.tanh(out / 0.95)).astype(np.float32)
-        return out
+        # Continuous C1 soft-knee limiter above 0.85 (no frame step discontinuity)
+        knee, headroom = 0.85, 0.13
+        mag = np.abs(out)
+        over = mag > knee
+        if np.any(over):
+            out = out.copy()
+            out[over] = np.sign(out[over]) * (knee + headroom * np.tanh((mag[over] - knee) / headroom))
+        return out.astype(np.float32, copy=False)
 
 
 class SpectrumMeter:
@@ -357,8 +360,8 @@ class StreamingResampler:
         self.phase = float(positions[-1] + self.step - n_new)
 
         shifted = positions + 1.0
-        idx = np.floor(shifted).astype(np.int64)
-        t = (shifted - idx).astype(np.float32)[:, np.newaxis]
+        idx = np.minimum(np.floor(shifted).astype(np.int64), n_new)
+        t = np.clip((shifted - idx).astype(np.float32), 0.0, 1.0)[:, np.newaxis]
 
         p0 = buf[idx - 1]
         p1 = buf[idx]
@@ -778,6 +781,25 @@ def cmd_live(args: argparse.Namespace) -> int:
         f"pf_beta={args.post_filter_beta:.2f}, focus={use_focus}, ch={proc_ch})...\n"
     )
 
+    stop_event = threading.Event()
+    bypass_flag = [bool(getattr(args, "bypass", False))]
+
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    def _handle_bypass_on(_signum: int, _frame: object) -> None:
+        bypass_flag[0] = True
+
+    def _handle_bypass_off(_signum: int, _frame: object) -> None:
+        bypass_flag[0] = False
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _handle_bypass_on)
+    if hasattr(signal, "SIGUSR2"):
+        signal.signal(signal.SIGUSR2, _handle_bypass_off)
+
     with DeepFilter3Stream(
         channels=proc_ch,
         atten_lim_db=args.atten_lim,
@@ -804,8 +826,6 @@ def cmd_live(args: argparse.Namespace) -> int:
             reprime_frames=int(out_sr * reprime_sec),
         )
 
-        stop_event = threading.Event()
-        bypass_flag = [bool(getattr(args, "bypass", False))]
         use_agc = not bool(getattr(args, "no_agc", False))
         agc = AdaptiveAGC() if use_agc else None
         speaker_gate = None
@@ -813,22 +833,6 @@ def cmd_live(args: argparse.Namespace) -> int:
             from speaker_gate import NeuralSpeakerGate
             speaker_gate = NeuralSpeakerGate(voiceprint_path=getattr(args, "voice_profile", None), sample_rate=SAMPLE_RATE)
         meter = SpectrumMeter(sr=SAMPLE_RATE, n_fft=FRAME_LENGTH, n_bands=16)
-
-        def _handle_signal(_signum: int, _frame: object) -> None:
-            stop_event.set()
-
-        def _handle_bypass_on(_signum: int, _frame: object) -> None:
-            bypass_flag[0] = True
-
-        def _handle_bypass_off(_signum: int, _frame: object) -> None:
-            bypass_flag[0] = False
-
-        signal.signal(signal.SIGINT, _handle_signal)
-        signal.signal(signal.SIGTERM, _handle_signal)
-        if hasattr(signal, "SIGUSR1"):
-            signal.signal(signal.SIGUSR1, _handle_bypass_on)
-        if hasattr(signal, "SIGUSR2"):
-            signal.signal(signal.SIGUSR2, _handle_bypass_off)
 
         def in_cb(indata: np.ndarray, _frames: int, _time_info: object, _status: object) -> None:
             if stop_event.is_set():

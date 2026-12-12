@@ -103,7 +103,8 @@ static void topology(void) {
         CHECK(!number(d, kAudioDevicePropertyIsHidden));
         CHECK(number(d, kAudioDevicePropertyDeviceCanBeDefaultDevice));
         CHECK(!number(d, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice));
-        CHECK(!number(d, kAudioDevicePropertySafetyOffset) && !number(d, kAudioDevicePropertyLatency));
+        CHECK(number(d, kAudioDevicePropertySafetyOffset) == 64 && !number(d, kAudioDevicePropertyLatency));
+        CHECK(number(d, kAudioDevicePropertyZeroTimeStampPeriod) >= 10923);
         bool input = d == mic || d == tap;
         ID value;
         fetch(d, kAudioDevicePropertyStreams, input ? OUT : IN, &value, 0);

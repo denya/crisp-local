@@ -1067,16 +1067,6 @@ def cmd_live(args):
                     return np.pad(data, (0, n - avail))
                 return data
 
-    if args.convert_style and PRESETS[args.preset]["arch"] != "v2":
-        sys.stderr.write("--convert-style is only supported with --preset v2-accent.\n")
-        return 64
-    if args.convert_style:
-        sys.stderr.write(
-            "Note: --convert-style (AR+CFM) requires ~1.3s+ per clause and is intended for utterance/offline mode; "
-            "falling back to low-latency v2 CFM streaming for live CoreAudio.\n"
-        )
-        args.convert_style = False
-
     device = pick_device()
     sys.stderr.write(f"Loading Crisp Live Accent ({args.preset}) on {device}...\n")
     eng = load_engine(
@@ -1085,7 +1075,6 @@ def cmd_live(args):
         fp16=not args.fp32,
         lora_path=args.lora,
         lora_scale=args.lora_scale,
-        convert_style=False,
     )
     if eng["lora"]:
         sys.stderr.write(
@@ -1189,8 +1178,8 @@ def cmd_live(args):
                 return np.zeros(0, dtype=np.float32)
             self.phase = float(pos[-1] + self.step - n_new)
             shifted = pos + 1.0
-            idx = np.floor(shifted).astype(np.int64)
-            t = (shifted - idx).astype(np.float32)
+            idx = np.minimum(np.floor(shifted).astype(np.int64), n_new)
+            t = np.clip((shifted - idx).astype(np.float32), 0.0, 1.0)
             p0, p1, p2, p3 = buf[idx - 1], buf[idx], buf[idx + 1], buf[idx + 2]
             t2 = t * t
             t3 = t2 * t

@@ -51,6 +51,9 @@ def main():
     ap.add_argument("--lora", default="", help="Optional LoRA adapter path")
     ap.add_argument("--atten-lim", type=float, default=100.0, help="DF3 max attenuation in dB")
     ap.add_argument("--no-focus", action="store_true", help="Disable DF3 near-field focus")
+    ap.add_argument("--no-agc", action="store_true", help="Disable adaptive AGC")
+    ap.add_argument("--speaker-gate", action="store_true", help="Enable Neural Speaker Gate")
+    ap.add_argument("--voice-profile", default="", help="Optional speaker voiceprint .npy path")
     ap.add_argument("--out-dir", required=True, help="Directory to write original.wav and processed.wav")
     args = ap.parse_args()
 
@@ -115,18 +118,29 @@ def main():
     mode = args.mode
     env = dict(os.environ)
 
-    if mode.startswith("accent-"):
+    if mode in ("clone-accent", "accent-v2-cloned"):
+        emit("STATE:LOADING_MODEL")
+        vref = args.voice_ref if (args.voice_ref and Path(args.voice_ref).is_file()) else str(orig_path)
+        cmd = [
+            str(ROOT / "audio" / "live-accent" / ".venv" / "bin" / "python"),
+            str(ROOT / "audio" / "live-accent" / "clone_accent.py"),
+            "--benchmark",
+            "--input", str(orig_path),
+            "--output", str(proc_path),
+            "--voice-ref", vref,
+        ]
+        if args.ref and Path(args.ref).is_file():
+            cmd.extend(["--ref", args.ref])
+    elif mode.startswith("accent-"):
         emit("STATE:LOADING_MODEL")
         preset_map = {
             "accent-fast": "fast",
             "accent-v2": "v2-accent",
-            "accent-v2-cloned": "v2-accent",
             "accent-clarity": "clarity",
         }
         preset = preset_map.get(mode, "fast")
-        # If local HF cache already exists, stay offline so HuggingFace metadata checks never hang
-        hf_cache = ROOT / "audio" / "live-accent" / ".cache" / "hf"
-        if hf_cache.is_dir() and preset in ("fast", "v2-accent"):
+        ckpt_dir = ROOT / "audio" / "live-accent" / ".vendor" / "seed-vc" / "checkpoints" / "models--Plachta--Seed-VC"
+        if ckpt_dir.is_dir() and preset in ("fast", "v2-accent"):
             env.setdefault("HF_HUB_OFFLINE", "1")
         cmd = [
             str(ROOT / "audio" / "live-accent" / "crisp-accent"),
@@ -136,10 +150,6 @@ def main():
             "--input", str(orig_path),
             "--output", str(proc_path),
         ]
-        if mode == "accent-v2-cloned" or (preset == "v2-accent" and args.voice_ref and Path(args.voice_ref).is_file()):
-            cmd.append("--convert-style")
-            vref = args.voice_ref if (args.voice_ref and Path(args.voice_ref).is_file()) else str(orig_path)
-            cmd.extend(["--voice-ref", vref])
         if args.ref and Path(args.ref).is_file():
             cmd.extend(["--ref", args.ref])
         if args.lora and Path(args.lora).is_file():
@@ -155,6 +165,12 @@ def main():
         ]
         if args.no_focus:
             cmd.append("--no-focus")
+        if args.no_agc:
+            cmd.append("--no-agc")
+        if args.speaker_gate:
+            cmd.append("--speaker-gate")
+            if args.voice_profile and Path(args.voice_profile).is_file():
+                cmd.extend(["--voice-profile", args.voice_profile])
 
     import tempfile
     stdout_tmp = tempfile.TemporaryFile(mode="w+")

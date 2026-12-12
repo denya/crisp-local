@@ -24,10 +24,10 @@ Real-time, 100% local streaming English accent neutralization powered by **Seed-
 # 1. One-time isolated setup inside audio/live-accent/.venv
 ./audio/live-accent/setup.sh
 
-# 2. Benchmark streaming presets (fast / clarity / v2-accent)
+# 2. Benchmark streaming presets (fast / v2-accent) or Variant A cloned-voice accent
 ./audio/live-accent/crisp-accent --preset fast --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav
 ./audio/live-accent/crisp-accent --preset v2-accent --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav
-./audio/live-accent/crisp-accent --preset v2-accent --convert-style --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav
+./audio/live-accent/.venv/bin/python audio/live-accent/clone_accent.py --benchmark --accent gb --input path/to/speech.wav --output /tmp/out.wav
 
 # 3. Load an accent LoRA adapter (0.0 ms runtime overhead)
 ./audio/live-accent/crisp-accent --preset fast --lora path/to/accent_lora.safetensors --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav

@@ -27,6 +27,7 @@ echo "Installing Apple Silicon PyTorch + Seed-VC dependencies..."
 export UV_CACHE_DIR="$ROOT/.cache/uv"
 uv pip install --python .venv/bin/python \
   torch torchaudio \
+  deepfilternet-slim==0.1.0 \
   numpy scipy soundfile librosa \
   transformers==4.46.3 \
   huggingface-hub \
