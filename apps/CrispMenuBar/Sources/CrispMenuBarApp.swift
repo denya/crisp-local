@@ -37,15 +37,14 @@ extension View {
 
 struct CrispPopoverView: View {
     @ObservedObject var controller: CrispController
-    @State var expanded: Side?
 
     var body: some View {
-        let height = max(380, (NSScreen.main?.visibleFrame.height ?? 800) - 48)
+        let height = max(360, (NSScreen.main?.visibleFrame.height ?? 800) - 48)
         ViewThatFits(in: .vertical) {
             content.fixedSize(horizontal: false, vertical: true)
             ScrollView { content }.frame(height: height)
         }
-        .frame(width: 396)
+        .frame(width: 326)
         .frame(maxHeight: height)
         .fixedSize(horizontal: false, vertical: true)
         .tint(CrispStyle.button)
@@ -56,46 +55,49 @@ struct CrispPopoverView: View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 if let icon = CrispStyle.icon {
-                    Image(nsImage: icon).resizable().frame(width: 30, height: 30)
+                    Image(nsImage: icon).resizable().frame(width: 24, height: 24)
                 }
-                Text("Crisp").font(.system(size: 19, weight: .bold, design: .rounded))
+                Text("Crisp").font(.system(size: 16, weight: .semibold, design: .rounded))
                 Spacer()
                 Button {
                     controller.previewMic.toggle()
                 } label: {
-                    Label(controller.previewMic ? "Stop preview" : "Mic preview",
-                          systemImage: controller.previewMic ? "stop.circle.fill" : "waveform")
+                    Image(systemName: controller.previewMic ? "stop.circle.fill" : "waveform")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(controller.previewMic ? CrispStyle.green : .secondary)
+                        .frame(width: 26, height: 26)
                 }
-                .controlSize(.small)
-                .help("Run the microphone while this panel is open. No recording is saved.")
+                .buttonStyle(.plain)
+                .help(controller.previewMic ? "Stop live mic monitor" : "Monitor live mic spectrum without a call")
                 Button(action: controller.showSettings) {
-                    Image(systemName: "gearshape").font(.title3).frame(width: 28, height: 28)
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Settings")
-                .help("Settings")
+                .help("Settings (⌘,)")
                 .keyboardShortcut(",", modifiers: .command)
             }
-            .padding(.horizontal, 3)
-            RouteCard(controller: controller, bridge: controller.mic, expanded: $expanded)
-            RouteCard(controller: controller, bridge: controller.speaker, expanded: $expanded)
+            .padding(.horizontal, 2)
+
+            RouteCard(controller: controller, bridge: controller.mic)
+            RouteCard(controller: controller, bridge: controller.speaker)
             StudioCard(studio: controller.studio, record: controller.record,
-                       preview: controller.settings.micAccent ? "Accent conversion" : "Noise cancellation")
+                       preview: controller.settings.micAccent ? "Accent" : "Noise Cancellation")
             if let message = controller.lastBanner {
                 Notice(text: message) { controller.lastBanner = nil }
             }
             HStack {
-                Button(action: controller.openRecordingsDashboard) {
-                    Label("Recordings", systemImage: "waveform.circle")
-                }
                 Spacer()
-                Button("Quit Crisp") { NSApp.terminate(nil) }.keyboardShortcut("q")
+                Button("Quit") { NSApp.terminate(nil) }
+                    .keyboardShortcut("q")
             }
             .buttonStyle(.plain)
-            .font(.callout)
+            .font(.system(size: 11.5))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 5)
-            .padding(.top, 2)
+            .padding(.horizontal, 4)
         }
         .padding(12)
     }
@@ -134,35 +136,43 @@ private struct StudioCard: View {
     let preview: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Label("Record & Listen", systemImage: "headphones").font(.headline)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Test Mic")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(studio.phase == .idle && studio.error == nil && studio.status != "Cancelled"
+                         ? "Record & compare (\(preview))"
+                         : studio.status)
+                        .monospacedDigit()
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer()
                 if studio.busy {
                     if studio.phase == .recording {
-                        Button("Finish", action: studio.finishEarly)
-                    } else { ProgressView().controlSize(.small) }
+                        Button("Stop", action: studio.finishEarly)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
                     Button("Cancel") { studio.cancel() }
                 } else {
-                    Button(action: record) {
-                        Label(studio.phase == .ready ? "Record Again" : "Record", systemImage: "record.circle")
-                    }.buttonStyle(.borderedProminent).tint(CrispStyle.button)
+                    Button(studio.phase == .ready ? "Again" : "Record", action: record)
+                        .buttonStyle(.bordered)
                 }
             }
-            Text(studio.phase == .idle && studio.error == nil && studio.status != "Cancelled" ? "\(preview) · 8-second microphone test" : studio.status)
-                .monospacedDigit().font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             if studio.phase == .recording {
-                ProgressView(value: studio.level).tint(CrispStyle.button).accessibilityLabel("Microphone level")
+                ProgressView(value: studio.level).tint(CrispStyle.button)
             }
             if let error = studio.error { ErrorDetail(message: error) }
             if studio.phase == .ready {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     playback(.original)
                     playback(.processed)
                     Spacer(minLength: 0)
                     Button(action: studio.reveal) { Image(systemName: "folder") }
-                        .help("Reveal in Finder").accessibilityLabel("Reveal in Finder")
+                        .help("Reveal in Finder")
                 }
             }
         }
