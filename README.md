@@ -109,7 +109,17 @@ Then complete these steps:
 ## How It Works
 
 ### 1. Two isolated CoreAudio buses
-Crisp.app prefers the native driver. Select only Crisp Microphone and Crisp Speaker in calls. Crisp Mic Sink and Crisp Speaker Tap are visible helper endpoints.
+Crisp.app prefers the native driver. `Crisp Mic Sink` and `Crisp Speaker Tap` are hidden internal endpoints (`kAudioDevicePropertyIsHidden = 1`), so call apps only show **Crisp Microphone** and **Crisp Speaker**.
+
+### Building a Signed & Notarized Release (`.pkg` + `.dmg`)
+```bash
+# Local ad-hoc standalone build + unsigned PKG + DMG
+./scripts/package-release.sh --ad-hoc
+
+# Signed & Apple-notarized release (requires Developer ID Application + Installer certs and `asc` auth)
+./scripts/package-release.sh --notarize
+```
+Outputs land in `dist/Crisp-Local-<version>-arm64.pkg` (installs `/Applications/Crisp.app` + `/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver` and reloads `coreaudiod`) and `dist/Crisp-Local-<version>-arm64.dmg`.
 
 ```text
 OUTGOING (Microphone)

@@ -226,8 +226,8 @@ static OSStatus property(Driver self, ID id, const Address *a, UInt32 qsize, con
             case kAudioDevicePropertyClockAlgorithm: UINT(kAudioDeviceClockAlgorithmRaw);
             case kAudioDevicePropertyClockIsStable: UINT(1);
             // Hidden devices are omitted from kAudioHardwarePropertyDevices.
-            case kAudioDevicePropertyIsHidden: UINT(0);
-            case kAudioDevicePropertyDeviceCanBeDefaultDevice: UINT(global || direction);
+            case kAudioDevicePropertyIsHidden: UINT(d == Sink || d == Tap ? 1 : 0);
+            case kAudioDevicePropertyDeviceCanBeDefaultDevice: UINT((d == Mic || d == Speaker) && (global || direction));
             case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: UINT(0);
             case kAudioDevicePropertySafetyOffset: UINT(SafetyFrames);
             case kAudioDevicePropertyLatency: UINT(0);

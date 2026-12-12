@@ -26,6 +26,7 @@ enum Backend: String, Codable {
 
 enum AccentMode: String, CaseIterable, Codable {
     case cloneAccent = "clone-accent", fast
+    var model: OptionalModel { self == .fast ? .accentFast : .accentCloned }
     var label: String {
         switch self {
         case .cloneAccent: "Cloned Voice + Accent (Parakeet + Kokoro)"
@@ -91,6 +92,10 @@ struct AudioSettings: Codable, Equatable {
 
     func enabled(_ side: Side) -> Bool { side == .mic ? micEnabled : speakerEnabled }
     func accent(_ side: Side) -> Bool { side == .mic ? micAccent : speakerAccent }
+    mutating func disable(_ model: OptionalModel) {
+        if model == .speakerGate && backend == .speakerGate { backend = .deepFilter }
+        if model == mode.model { micAccent = false; speakerAccent = false }
+    }
     func uid(_ side: Side) -> String { side == .mic ? micUID : speakerUID }
 
     var accentArguments: [String] {
@@ -176,14 +181,12 @@ struct Engine {
     let signalBypass: Bool
     let gainOn, gainOff: Bool
 
-    init(root: String, name: String) {
+    init(root: String, name: String, nativeBin: String? = nil) {
         let folder = root + "/audio/live-" + name
         let python = folder + "/.venv/bin/python"
         let script = folder + "/engine.py"
-        let nativeBin = folder + "/native/target/release/crisp-df-native"
-        let hasNative = name == "df" && FileManager.default.isExecutableFile(atPath: nativeBin)
         let usePython = FileManager.default.isExecutableFile(atPath: python)
-        if hasNative {
+        if let nativeBin {
             path = nativeBin
             prefix = []
             signalBypass = true
@@ -210,6 +213,7 @@ struct Pipeline: Equatable {
 
 struct Engines {
     let root: String
+    let bundleURL: URL
     let df, accent: Engine
     var supportsMix: Bool {
         df.signalBypass && df.gainOff
@@ -223,23 +227,62 @@ struct Engines {
         return supportsMix && customEQ && !s.accent(side) && (side == .speaker || s.backend == .deepFilter)
     }
 
-    var hasNativeDF: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-df/native/target/release/crisp-df-native") }
+    let hasNativeDF: Bool
+    var hasAccentRuntime: Bool {
+        FileManager.default.isExecutableFile(atPath: root + "/audio/live-accent/.venv/bin/python")
+    }
     var voiceprintPath: String { root + "/audio/live-df/voiceprint.npy" }
     var hasSpeakerGate: Bool { FileManager.default.isReadableFile(atPath: voiceprintPath) }
     var bvc: String { root + "/audio/live-bvc/crisp-bvc" }
     var hasBVC: Bool { FileManager.default.isExecutableFile(atPath: bvc) }
     var hasWerman: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-mic/.build/werman/live-mic") }
 
-    init(root: String) {
+    static func runtimeRoot(bundle: Bundle = .main) -> String {
+        let fm = FileManager.default
+        if let path = bundle.object(forInfoDictionaryKey: "CrispRepoRoot") as? String,
+           !path.isEmpty, fm.fileExists(atPath: path) { return path }
+        var directory = bundle.bundleURL
+        while directory.path != "/" {
+            if fm.fileExists(atPath: directory.appendingPathComponent("audio/live-df/engine.py").path) {
+                return directory.path
+            }
+            directory.deleteLastPathComponent()
+        }
+        // A standalone helper still needs a valid working directory.
+        return bundle.bundleURL.path
+    }
+
+    private static func resolve(_ relative: String, in bundle: URL, fallback: String) -> String {
+        let path = bundle.appendingPathComponent("Contents/" + relative).path
+        return FileManager.default.isExecutableFile(atPath: path) ? path : fallback
+    }
+
+    func aliasTool(_ side: Side) -> String {
+        Self.resolve("Helpers/" + URL(fileURLWithPath: side.aliasTool).lastPathComponent,
+                     in: bundleURL, fallback: root + "/audio/" + side.aliasTool)
+    }
+
+    var driverInstaller: String {
+        Self.resolve("Resources/install-driver.sh", in: bundleURL, fallback: root + "/audio/driver/install.sh")
+    }
+
+    init(root: String, bundleURL: URL = Bundle.main.bundleURL) {
         self.root = root
-        df = Engine(root: root, name: "df")
+        self.bundleURL = bundleURL
+        let native = Self.resolve("Helpers/crisp-df-native", in: bundleURL,
+                                  fallback: root + "/audio/live-df/native/target/release/crisp-df-native")
+        hasNativeDF = FileManager.default.isExecutableFile(atPath: native)
+        df = Engine(root: root, name: "df", nativeBin: hasNativeDF ? native : nil)
         accent = Engine(root: root, name: "accent")
     }
 
     func pipeline(_ s: AudioSettings, side: Side, device: AudioDeviceInfo, native: Bool) -> Pipeline {
         let endpoint = side.endpoint(native: native)
-        let live = ["--live", "--in-device", side == .mic ? device.name : endpoint.name,
-                    "--out-device", side == .mic ? endpoint.name : device.name]
+        func liveArgs(_ virtual: String) -> [String] {
+            ["--live", "--in-device", side == .mic ? device.name : virtual,
+             "--out-device", side == .mic ? virtual : device.name]
+        }
+        let live = liveArgs(endpoint.name)
         var args = live
         let engine: Engine
         if s.accent(side) {
@@ -268,6 +311,7 @@ struct Engines {
         } else {
             engine = df
             if !supportsMix(s, side) {
+                if native && hasNativeDF { args = liveArgs(endpoint.uid) }
                 let mix = s.mix(side)
                 args += ["--atten-lim", String(Int(mix.strength))]
                 if !mix.focus { args.append("--no-focus") }

@@ -1,10 +1,10 @@
 #!/bin/sh
-# Build the native Rust DeepFilterNet3 CoreAudio engine optimized for this Apple Silicon CPU.
+# Build the native Rust DeepFilterNet3 CoreAudio engine.
 # Also stages libdeepfilter.dylib + DeepFilterNet3_onnx.tar.gz into ../.cache/native/ so
 # the binary runs standalone with zero Python runtime dependency.
 set -eu
-DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-DF_ROOT=$(CDPATH= cd -- "$DIR/.." && pwd)
+DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+DF_ROOT=$(CDPATH='' cd -- "$DIR/.." && pwd)
 
 mkdir -p "$DF_ROOT/.cache/native"
 
@@ -21,5 +21,14 @@ if [ ! -f "$DF_ROOT/.cache/native/libdeepfilter.dylib" ] || [ ! -f "$DF_ROOT/.ca
 fi
 
 cd "$DIR"
-RUSTFLAGS="-C target-cpu=native" cargo build --release
+if [ "${CRISP_RELEASE:-0}" = 1 ]; then
+  # Use the baseline Apple Silicon target and avoid embedding local panic paths.
+  export CARGO_ENCODED_RUSTFLAGS
+  CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s' \
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+    "--remap-path-prefix=$DIR=/crisp-df-native")
+else
+  export RUSTFLAGS="-C target-cpu=native"
+fi
+cargo build --locked --release
 echo "Built $DIR/target/release/crisp-df-native"

@@ -133,6 +133,30 @@ final class CoreAudioMonitor {
         return arr
     }
 
+    private static func deviceID(forUID uid: String) -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let string = uid as CFString
+        let status = withExtendedLifetime(string) {
+            var qualifier = Unmanaged.passUnretained(string)
+            return AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr,
+                                              UInt32(MemoryLayout<CFString>.size), &qualifier, &size, &id)
+        }
+        return status == noErr && size == MemoryLayout<AudioDeviceID>.size ? id : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    static func includingHelpers(_ visible: [AudioDeviceID], lookup: (String) -> AudioDeviceID) -> [AudioDeviceID] {
+        var ids = visible
+        for uid in [crispDriverMicSinkUID, crispDriverSpeakerTapUID] {
+            let id = lookup(uid)
+            if id != kAudioObjectUnknown && !ids.contains(id) { ids.append(id) }
+        }
+        return ids
+    }
+
     private static func streamStats(_ id: AudioDeviceID, input: Bool) -> (channels: Int, rate: Int) {
         let scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
         let streams = getIDs(id, kAudioDevicePropertyStreams, scope)
@@ -164,7 +188,7 @@ final class CoreAudioMonitor {
         let sys = AudioObjectID(kAudioObjectSystemObject)
         let defIn: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultInputDevice)
         let defOut: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice)
-        let rawIDs = getIDs(sys, kAudioHardwarePropertyDevices)
+        let rawIDs = includingHelpers(getIDs(sys, kAudioHardwarePropertyDevices), lookup: deviceID(forUID:))
 
         var devs: [AudioDeviceInfo] = []
         var hasBH2 = false, hasBH16 = false, hasMicAlias = false, hasSpkAlias = false

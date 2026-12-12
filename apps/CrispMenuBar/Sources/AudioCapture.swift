@@ -3,8 +3,9 @@ import Accelerate
 import AVFoundation
 
 // Core Audio converts the chosen devices to a common mono float format. The
-// compatibility bridge uses a bounded pool and never saves its audio.
-final class AudioCapture {
+// compatibility bridge uses a bounded pool and never saves its audio. All
+// mutable state, including Core Audio callbacks, is confined to queue.
+final class AudioCapture: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.crisp-local.capture", qos: .userInitiated)
     private var input: AudioQueueRef?
     private var output: AudioQueueRef?
@@ -110,11 +111,17 @@ final class AudioCapture {
         queue.async { [self] in
             guard !stopped else { return }
             stopped = true
-            let streams = [input, output].compactMap { $0 }
+            // Transfer sole ownership to the disposal queue. No callback
+            // uses these handles after stopped is set on the capture queue.
+            struct Disposal: @unchecked Sendable {
+                let streams: [AudioQueueRef]
+                func dispose() { streams.forEach { AudioQueueDispose($0, true) } }
+            }
+            let disposal = Disposal(streams: [input, output].compactMap { $0 })
             input = nil
             output = nil
             // Synchronous disposal can wait for an outstanding callback.
-            DispatchQueue.global().async { streams.forEach { AudioQueueDispose($0, true) } }
+            DispatchQueue.global().async { disposal.dispose() }
             guard let url, let completion else { return }
             let result = Result { try writeClip(url) }
             DispatchQueue.main.async { completion(result) }

@@ -84,6 +84,7 @@ static void topology(void) {
     sink = lookup(CFSTR("app.crisp-local.driver.mic-sink"));
     speaker = lookup(CFSTR("app.crisp-local.driver.speaker"));
     tap = lookup(CFSTR("app.crisp-local.driver.speaker-tap"));
+    CHECK(sink && sink == list[1] && tap && tap == list[3]);
     CHECK(!lookup(CFSTR("no-such-device")));
     ID ids[] = {mic, sink, speaker, tap};
     CFStringRef names[] = {CFSTR("Crisp Microphone"), CFSTR("Crisp Mic Sink"),
@@ -100,13 +101,18 @@ static void topology(void) {
         CHECK(number(d, kAudioObjectPropertyOwner) == plugin);
         CHECK(number(d, kAudioObjectPropertyClass) == kAudioDeviceClassID);
         CHECK(number(d, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual);
-        CHECK(!number(d, kAudioDevicePropertyIsHidden));
-        CHECK(number(d, kAudioDevicePropertyDeviceCanBeDefaultDevice));
+        bool hidden = d == sink || d == tap;
+        CHECK(number(d, kAudioDevicePropertyIsHidden) == hidden);
+        CHECK(number(d, kAudioDevicePropertyDeviceCanBeDefaultDevice) == !hidden);
         CHECK(!number(d, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice));
         CHECK(number(d, kAudioDevicePropertySafetyOffset) == 64 && !number(d, kAudioDevicePropertyLatency));
         CHECK(number(d, kAudioDevicePropertyZeroTimeStampPeriod) >= 10923);
         bool input = d == mic || d == tap;
         ID value;
+        fetch(d, kAudioDevicePropertyDeviceCanBeDefaultDevice, input ? IN : OUT, &value, sizeof(value));
+        CHECK(value == !hidden);
+        fetch(d, kAudioDevicePropertyDeviceCanBeDefaultDevice, input ? OUT : IN, &value, sizeof(value));
+        CHECK(!value);
         fetch(d, kAudioDevicePropertyStreams, input ? OUT : IN, &value, 0);
         fetch(d, kAudioDevicePropertyStreams, input ? IN : OUT, &value, sizeof(value));
         CHECK(value == st && number(st, kAudioObjectPropertyOwner) == d);

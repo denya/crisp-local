@@ -18,6 +18,7 @@ final class Studio: ObservableObject {
     @Published private(set) var level = 0.0
     @Published private(set) var elapsed = 0.0
     @Published private(set) var playing: Track?
+    var recordingsChanged: (() -> Void)?
     private var clip: Clip?
     private var task: Process?
     private var capture: AudioCapture?
@@ -37,7 +38,8 @@ final class Studio: ObservableObject {
         guard let device else { error = "Connect a microphone to record a test."; return }
         stopPlayback()
         let folder = directory.appendingPathComponent("studio-test", isDirectory: true)
-        if settings.micAccent || Engines(root: root).supportsMix {
+        let engines = Engines(root: root)
+        if engines.hasNativeDF || settings.micAccent || engines.supportsMix {
             recordNative(root: root, settings: settings, device: device, folder: folder)
             return
         }
@@ -47,7 +49,6 @@ final class Studio: ObservableObject {
             error = "Install the local audio environment with audio/live-df/setup.sh."
             return
         }
-        let engines = Engines(root: root)
         var args = ["-u", audio + "/test-record.py", "--in-device", device.name, "--seconds", "8",
                     "--mode", "deepfilter3", "--out-dir", folder.path, "--atten-lim", String(Int(settings.micMix.strength))]
         if !settings.micMix.focus { args.append("--no-focus") }
@@ -112,7 +113,7 @@ final class Studio: ObservableObject {
                             "--input", original, "--output", processed]
                 if !settings.micMix.focus { args.append("--no-focus") }
                 if !settings.micMix.agc { args.append("--no-agc") }
-                launch(Command(path: root + "/audio/live-df/crisp-df", args: args), root: root)
+                launch(Command(path: engines.df.path, args: args), root: root)
             }
             return
         }
@@ -227,6 +228,7 @@ final class Studio: ObservableObject {
             return
         }
         phase = .ready
+        recordingsChanged?()
         status = String(format: "%.1fs · Compare both takes", clip.durationSec)
     }
 
@@ -275,6 +277,15 @@ final class Studio: ObservableObject {
         level = 0
         status = reason == nil ? "Cancelled" : "Test failed"
         error = reason
+        recordingsChanged?()
+    }
+
+    func discardRecordings() {
+        stopPlayback()
+        cancel()
+        clip = nil
+        elapsed = 0
+        status = "Compare your voice before and after."
     }
 
     func play(_ track: Track) {

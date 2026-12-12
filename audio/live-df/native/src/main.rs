@@ -10,8 +10,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, SampleFormat, StreamConfig, SupportedStreamConfigRange};
 use libloading::{Library, Symbol};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
@@ -635,6 +633,19 @@ impl OutputDrainer {
 
 fn find_assets(lib_override: Option<&Path>, model_override: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
     let exe = env::current_exe().ok();
+    let (bundle_lib, bundle_model) = bundle_assets(exe.as_deref());
+    let resolve = |explicit: Option<&Path>, key: &str, bundled: Option<PathBuf>| {
+        // An explicit CLI path is authoritative, including errors opening it.
+        explicit.map(PathBuf::from)
+            .or_else(|| env::var_os(key).map(PathBuf::from).filter(|p| p.is_file()))
+            .or(bundled)
+    };
+    let lib = resolve(lib_override, "CRISP_DF_LIB", bundle_lib);
+    let model = resolve(model_override, "CRISP_DF_MODEL", bundle_model);
+    if lib.is_some() && model.is_some() {
+        return (lib, model);
+    }
+
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(p) = exe.as_ref().and_then(|e| e.parent()) {
         // Handle native/target/release/crisp-df-native -> audio/live-df/
@@ -654,7 +665,7 @@ fn find_assets(lib_override: Option<&Path>, model_override: Option<&Path>) -> (O
         roots.push(cwd.join("audio/live-df"));
     }
 
-    let lib = lib_override.map(PathBuf::from).or_else(|| {
+    let lib = lib.or_else(|| {
         for r in &roots {
             for rel in [
                 ".cache/native/libdeepfilter.dylib",
@@ -673,7 +684,7 @@ fn find_assets(lib_override: Option<&Path>, model_override: Option<&Path>) -> (O
         None
     });
 
-    let model = model_override.map(PathBuf::from).or_else(|| {
+    let model = model.or_else(|| {
         for r in &roots {
             for rel in [
                 ".cache/native/DeepFilterNet3_onnx.tar.gz",
@@ -693,6 +704,18 @@ fn find_assets(lib_override: Option<&Path>, model_override: Option<&Path>) -> (O
     });
 
     (lib, model)
+}
+
+fn bundle_assets(exe: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(contents) = exe.and_then(Path::parent).and_then(Path::parent) else {
+        return (None, None);
+    };
+    let lib = ["Frameworks/libdeepfilter.dylib", "Resources/libdeepfilter.dylib"]
+        .into_iter()
+        .map(|rel| contents.join(rel))
+        .find(|path| path.is_file());
+    let model = contents.join("Resources/DeepFilterNet3_onnx.tar.gz");
+    (lib, model.is_file().then_some(model))
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -786,7 +809,7 @@ fn parse_args() -> Result<Args, String> {
             "--lib" => a.lib_path = Some(PathBuf::from(next(&mut i, "--lib")?)),
             "--model" => a.model_path = Some(PathBuf::from(next(&mut i, "--model")?)),
             "-h" | "--help" => {
-                eprintln!("crisp-df-native [--check|--list-devices|--benchmark --input WAV|--live --in-device NAME --out-device NAME]");
+                eprintln!("crisp-df-native [--check|--list-devices|--benchmark --input WAV|--live --in-device NAME_OR_UID --out-device NAME_OR_UID]");
                 std::process::exit(0);
             }
             other => return Err(format!("Unknown argument: {other}")),
@@ -877,27 +900,7 @@ struct DevInfo {
 }
 
 fn cmd_list_devices() -> Result<ExitCode, String> {
-    let host = cpal::default_host();
-    let mut list = Vec::new();
-    for (idx, d) in host.devices().map_err(|e| e.to_string())?.enumerate() {
-        let name = d.name().unwrap_or_else(|_| format!("Device {idx}"));
-        let in_cfg = d.default_input_config().ok();
-        let out_cfg = d.default_output_config().ok();
-        let in_ch = in_cfg.as_ref().map(|c| c.channels()).unwrap_or(0);
-        let out_ch = out_cfg.as_ref().map(|c| c.channels()).unwrap_or(0);
-        let rate = in_cfg
-            .as_ref()
-            .map(|c| c.sample_rate().0)
-            .or_else(|| out_cfg.as_ref().map(|c| c.sample_rate().0))
-            .unwrap_or(SAMPLE_RATE);
-        list.push(DevInfo {
-            index: idx,
-            name,
-            in_channels: in_ch,
-            out_channels: out_ch,
-            default_rate: rate,
-        });
-    }
+    let list = platform::list_devices()?;
     println!("{}", serde_json::to_string_pretty(&list).unwrap());
     Ok(ExitCode::SUCCESS)
 }
@@ -1064,79 +1067,618 @@ fn cmd_benchmark(args: &Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_device(spec: &str, is_input: bool) -> Result<Device, String> {
-    let host = cpal::default_host();
-    let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        return if is_input {
-            host.default_input_device().ok_or_else(|| "No default input device".into())
-        } else {
-            host.default_output_device().ok_or_else(|| "No default output device".into())
-        };
-    }
-    let devs: Vec<Device> = if is_input {
-        host.input_devices().map_err(|e| e.to_string())?.collect()
+const TAP_UID: &str = "app.crisp-local.driver.speaker-tap";
+
+#[cfg(target_os = "macos")]
+fn device_uid(spec: &str) -> &str {
+    if spec.eq_ignore_ascii_case("Crisp Mic Sink") {
+        "app.crisp-local.driver.mic-sink"
+    } else if spec.eq_ignore_ascii_case("Crisp Speaker Tap") {
+        TAP_UID
     } else {
-        host.output_devices().map_err(|e| e.to_string())?.collect()
-    };
-    let lower = trimmed.to_lowercase();
-    for d in &devs {
-        if let Ok(n) = d.name() {
-            if n.to_lowercase() == lower {
-                return Ok(d.clone());
-            }
-        }
+        spec
     }
-    for d in &devs {
-        if let Ok(n) = d.name() {
-            if n.to_lowercase().contains(&lower) {
-                return Ok(d.clone());
-            }
-        }
-    }
-    Err(format!(
-        "{} audio device not found: {trimmed}",
-        if is_input { "Input" } else { "Output" }
-    ))
 }
 
-fn pick_f32_config(
-    ranges: Vec<SupportedStreamConfigRange>,
-    default_sr: u32,
-    default_ch: u16,
-    max_ch: u16,
-    is_bt: bool,
-) -> StreamConfig {
-    let want_ch = default_ch.min(max_ch).max(1);
-    let mut chosen_sr = default_sr;
-    let mut chosen_ch = want_ch;
-    for r in &ranges {
-        if r.sample_format() == SampleFormat::F32
-            && r.channels() == want_ch
-            && r.min_sample_rate().0 <= default_sr
-            && r.max_sample_rate().0 >= default_sr
-        {
-            chosen_sr = default_sr;
-            chosen_ch = want_ch;
-            break;
+// Both backends feed the same interleaved Float32 ring-buffer callbacks.
+enum Callback {
+    Input(Box<dyn FnMut(&[f32]) + Send>),
+    Output(Box<dyn FnMut(&mut [f32]) + Send>),
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{device_uid, Callback, DevInfo};
+    use coreaudio_sys::*;
+    use std::ffi::{c_void, CStr};
+    use std::mem::{offset_of, size_of, size_of_val};
+    use std::{ptr, slice};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {}
+
+    const GLOBAL: u32 = kAudioObjectPropertyScopeGlobal;
+    const SYSTEM: u32 = kAudioObjectSystemObject;
+    const FRAMES: u32 = 256;
+
+    fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress {
+            mSelector: selector,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain,
         }
     }
-    // Use small fixed AUHAL buffer (256 frames = 5.3 ms @ 48 kHz) on wired devices; Default on Bluetooth
-    let buffer_size = if is_bt {
-        BufferSize::Default
-    } else {
-        BufferSize::Fixed(256)
-    };
-    StreamConfig {
-        channels: chosen_ch,
-        sample_rate: cpal::SampleRate(chosen_sr),
-        buffer_size,
+
+    fn scope(input: bool) -> u32 {
+        if input {
+            kAudioObjectPropertyScopeInput
+        } else {
+            kAudioObjectPropertyScopeOutput
+        }
+    }
+
+    // Only used for fixed-size HAL values with the corresponding SDK type.
+    unsafe fn property<T: Default>(id: u32, selector: u32) -> Option<T> {
+        let mut value = T::default();
+        let mut bytes = size_of::<T>() as u32;
+        let status = AudioObjectGetPropertyData(
+            id,
+            &address(selector, GLOBAL),
+            0,
+            ptr::null(),
+            &mut bytes,
+            ptr::from_mut(&mut value).cast(),
+        );
+        (status == 0 && bytes as usize == size_of::<T>()).then_some(value)
+    }
+
+    // Both object IDs and AudioBufferList fit in u64-aligned storage.
+    fn array(id: u32, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)> {
+        let addr = address(selector, scope);
+        let mut bytes = 0;
+        unsafe {
+            if AudioObjectGetPropertyDataSize(id, &addr, 0, ptr::null(), &mut bytes) != 0
+                || bytes == 0
+            {
+                return None;
+            }
+            let mut values = vec![0u64; (bytes as usize).div_ceil(size_of::<u64>())];
+            let capacity = bytes;
+            let status = AudioObjectGetPropertyData(
+                id,
+                &addr,
+                0,
+                ptr::null(),
+                &mut bytes,
+                values.as_mut_ptr().cast(),
+            );
+            (status == 0 && bytes <= capacity).then_some((values, bytes as usize))
+        }
+    }
+
+    fn ids(id: u32, selector: u32, scope: u32) -> Option<Vec<u32>> {
+        let (values, bytes) = array(id, selector, scope)?;
+        if bytes % size_of::<u32>() != 0 {
+            return None;
+        }
+        let ids =
+            unsafe { slice::from_raw_parts(values.as_ptr().cast(), bytes / size_of::<u32>()) };
+        Some(ids.to_vec())
+    }
+
+    fn alive(id: u32) -> bool {
+        id != kAudioObjectUnknown
+            && unsafe { property::<u32>(id, kAudioDevicePropertyDeviceIsAlive) }.unwrap_or(0) != 0
+    }
+
+    pub(super) fn translate_uid_to_device(uid: &str) -> Option<u32> {
+        unsafe {
+            let string = CFStringCreateWithBytes(
+                ptr::null(),
+                uid.as_ptr(),
+                uid.len() as CFIndex,
+                kCFStringEncodingUTF8,
+                0,
+            );
+            if string.is_null() {
+                return None;
+            }
+            let mut id = kAudioObjectUnknown;
+            let mut bytes = size_of_val(&id) as u32;
+            let status = AudioObjectGetPropertyData(
+                SYSTEM,
+                &address(kAudioHardwarePropertyTranslateUIDToDevice, GLOBAL),
+                size_of_val(&string) as u32,
+                ptr::from_ref(&string).cast(),
+                &mut bytes,
+                ptr::from_mut(&mut id).cast(),
+            );
+            CFRelease(string.cast());
+            (status == 0 && bytes as usize == size_of_val(&id) && alive(id)).then_some(id)
+        }
+    }
+
+    fn name(id: u32) -> Option<String> {
+        unsafe {
+            let string: CFStringRef = property(id, kAudioObjectPropertyName)?;
+            if string.is_null() {
+                return None;
+            }
+            let size =
+                CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), kCFStringEncodingUTF8)
+                    + 1;
+            let mut buf = vec![0; size as usize];
+            let ok = CFStringGetCString(string, buf.as_mut_ptr(), size, kCFStringEncodingUTF8);
+            CFRelease(string.cast());
+            (ok != 0).then(|| CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        }
+    }
+
+    fn channels(id: u32, input: bool) -> Option<u16> {
+        let (storage, bytes) = array(id, kAudioDevicePropertyStreamConfiguration, scope(input))?;
+        let header = offset_of!(AudioBufferList, mBuffers);
+        if bytes < header {
+            return None;
+        }
+        let list = storage.as_ptr().cast::<AudioBufferList>();
+        let count = unsafe { (*list).mNumberBuffers as usize };
+        if count > (bytes - header) / size_of::<AudioBuffer>() {
+            return None;
+        }
+        let buffers = unsafe { buffer_slice(list) };
+        buffers.iter().try_fold(0u16, |n, b| {
+            n.checked_add(b.mNumberChannels.try_into().ok()?)
+        })
+    }
+
+    fn rate(id: u32) -> Option<u32> {
+        let hz: f64 = unsafe { property(id, kAudioDevicePropertyNominalSampleRate)? };
+        (hz.is_finite() && hz >= 1.0 && hz <= u32::MAX as f64).then(|| hz.round() as u32)
+    }
+
+    fn visible_devices() -> Result<Vec<u32>, String> {
+        ids(SYSTEM, kAudioHardwarePropertyDevices, GLOBAL)
+            .ok_or_else(|| "Cannot enumerate CoreAudio devices".into())
+    }
+
+    pub(super) fn list_devices() -> Result<Vec<DevInfo>, String> {
+        Ok(visible_devices()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| DevInfo {
+                index,
+                name: name(id).unwrap_or_else(|| format!("Device {index}")),
+                in_channels: channels(id, true).unwrap_or(0),
+                out_channels: channels(id, false).unwrap_or(0),
+                default_rate: rate(id).unwrap_or(0),
+            })
+            .collect())
+    }
+
+    pub(super) struct Device {
+        id: u32,
+        pub name: String,
+        pub channels: usize,
+        pub rate: u32,
+    }
+
+    fn find_id(spec: &str, input: bool) -> Option<u32> {
+        if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+            let selector = if input {
+                kAudioHardwarePropertyDefaultInputDevice
+            } else {
+                kAudioHardwarePropertyDefaultOutputDevice
+            };
+            return unsafe { property(SYSTEM, selector) }.filter(|&id| alive(id));
+        }
+        if let Some(id) = translate_uid_to_device(device_uid(spec)) {
+            return Some(id);
+        }
+        let lower = spec.to_lowercase();
+        let mut partial = None;
+        for id in visible_devices().ok()? {
+            let Some(label) = name(id) else { continue };
+            let label = label.to_lowercase();
+            if label.contains(&lower) && alive(id) && channels(id, input).unwrap_or(0) > 0 {
+                if label == lower {
+                    return Some(id);
+                }
+                partial.get_or_insert(id);
+            }
+        }
+        partial
+    }
+
+    pub(super) fn resolve_device(spec: &str, input: bool) -> Result<Device, String> {
+        let direction = if input { "Input" } else { "Output" };
+        let id = find_id(spec.trim(), input)
+            .ok_or_else(|| format!("{direction} audio device not found: {spec}"))?;
+        let name = name(id).unwrap_or_else(|| spec.to_owned());
+        let rate = rate(id).ok_or_else(|| format!("Cannot read sample rate on {name}"))?;
+        let channels = channels(id, input)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("No {direction} channels on {name}"))?;
+        let streams = ids(id, kAudioDevicePropertyStreams, scope(input))
+            .filter(|ids| !ids.is_empty())
+            .ok_or_else(|| format!("Cannot read streams on {name}"))?;
+        for stream in streams {
+            let fmt: AudioStreamBasicDescription =
+                unsafe { property(stream, kAudioStreamPropertyVirtualFormat) }
+                    .ok_or_else(|| format!("Cannot read virtual format on {name}"))?;
+            let stride = if fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 {
+                1
+            } else {
+                fmt.mChannelsPerFrame
+            };
+            if fmt.mFormatID != kAudioFormatLinearPCM
+                || fmt.mBitsPerChannel != 32
+                || fmt.mFormatFlags & (kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian)
+                    != kAudioFormatFlagIsFloat
+                || fmt.mBytesPerFrame != stride * 4
+            {
+                return Err(format!("{name} requires a native Float32 virtual format"));
+            }
+        }
+        Ok(Device {
+            id,
+            name,
+            channels: channels.into(),
+            rate,
+        })
+    }
+
+    // HAL owns the variable-length list and sample memory for this callback only.
+    unsafe fn buffer_slice<'a>(list: *const AudioBufferList) -> &'a [AudioBuffer] {
+        slice::from_raw_parts(
+            ptr::addr_of!((*list).mBuffers).cast(),
+            (*list).mNumberBuffers as usize,
+        )
+    }
+
+    struct Context {
+        callback: Callback,
+        channels: usize,
+        scratch: Vec<f32>,
+    }
+
+    impl Context {
+        unsafe fn process(&mut self, buffers: &[AudioBuffer]) {
+            let mut channels = 0usize;
+            let mut frames = None;
+            for b in buffers {
+                let width = b.mNumberChannels as usize;
+                let bytes = b.mDataByteSize as usize;
+                if width == 0
+                    || b.mData.is_null()
+                    || !b.mData.cast::<f32>().is_aligned()
+                    || bytes % (4 * width) != 0
+                {
+                    return;
+                }
+                let n = bytes / (4 * width);
+                if frames.is_some_and(|prev| prev != n) {
+                    return;
+                }
+                frames = Some(n);
+                channels += width;
+            }
+            if channels != self.channels {
+                return;
+            }
+            let frames = frames.unwrap_or(0);
+            if let [b] = buffers {
+                // Usual case, including both Crisp helpers: no extra copies.
+                let samples = b.mData.cast::<f32>();
+                let len = frames * channels;
+                match &mut self.callback {
+                    Callback::Input(push) => push(slice::from_raw_parts(samples, len)),
+                    Callback::Output(pull) => pull(slice::from_raw_parts_mut(samples, len)),
+                }
+                return;
+            }
+
+            // Multiple buffers can each contain one or more interleaved channels.
+            // Chunk oversized callbacks without allocating on the audio thread.
+            for start in (0..frames).step_by(FRAMES as usize) {
+                let count = (frames - start).min(FRAMES as usize);
+                let block = &mut self.scratch[..count * channels];
+                if let Callback::Output(pull) = &mut self.callback {
+                    pull(block);
+                }
+                let mut offset = 0;
+                for b in buffers {
+                    let width = b.mNumberChannels as usize;
+                    let data = b.mData.cast::<f32>().add(start * width);
+                    for (i, frame) in block.chunks_exact_mut(channels).enumerate() {
+                        let group = &mut frame[offset..offset + width];
+                        let ptr = data.add(i * width);
+                        match self.callback {
+                            Callback::Input(_) => {
+                                ptr::copy_nonoverlapping(ptr, group.as_mut_ptr(), width)
+                            }
+                            Callback::Output(_) => {
+                                ptr::copy_nonoverlapping(group.as_ptr(), ptr, width)
+                            }
+                        }
+                    }
+                    offset += width;
+                }
+                if let Callback::Input(push) = &mut self.callback {
+                    push(block);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn io_proc(
+        _: u32,
+        _: *const AudioTimeStamp,
+        input: *const AudioBufferList,
+        _: *const AudioTimeStamp,
+        output: *mut AudioBufferList,
+        _: *const AudioTimeStamp,
+        client: *mut c_void,
+    ) -> OSStatus {
+        let context = &mut *client.cast::<Context>();
+        let list = match context.callback {
+            Callback::Input(_) => input,
+            Callback::Output(_) => output.cast_const(),
+        };
+        if !list.is_null() {
+            context.process(buffer_slice(list));
+        }
+        0
+    }
+
+    pub(super) struct Stream {
+        device: u32,
+        proc_id: AudioDeviceIOProcID,
+        context: *mut Context,
+    }
+
+    impl Device {
+        pub(super) fn open(&self, callback: Callback, bluetooth: bool) -> Result<Stream, String> {
+            unsafe {
+                if !bluetooth || property::<u32>(self.id, kAudioDevicePropertyIsHidden) == Some(1) {
+                    // A fixed-size request is optional. Some devices only support their own quantum.
+                    AudioObjectSetPropertyData(
+                        self.id,
+                        &address(kAudioDevicePropertyBufferFrameSize, GLOBAL),
+                        0,
+                        ptr::null(),
+                        size_of::<u32>() as u32,
+                        ptr::from_ref(&FRAMES).cast(),
+                    );
+                }
+                let context = Box::into_raw(Box::new(Context {
+                    callback,
+                    channels: self.channels,
+                    scratch: vec![0.0; FRAMES as usize * self.channels],
+                }));
+                let mut proc_id = None;
+                let status =
+                    AudioDeviceCreateIOProcID(self.id, Some(io_proc), context.cast(), &mut proc_id);
+                if status != 0 || proc_id.is_none() {
+                    drop(Box::from_raw(context));
+                    return Err(format!(
+                        "AudioDeviceCreateIOProcID on {}: {status}",
+                        self.name
+                    ));
+                }
+                let stream = Stream {
+                    device: self.id,
+                    proc_id,
+                    context,
+                };
+                let status = AudioDeviceStart(self.id, proc_id);
+                if status != 0 {
+                    return Err(format!("AudioDeviceStart on {}: {status}", self.name));
+                }
+                Ok(stream)
+            }
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            unsafe {
+                // Stop synchronously before unregistering and reclaiming client data.
+                let stop = AudioDeviceStop(self.device, self.proc_id);
+                let destroy = AudioDeviceDestroyIOProcID(self.device, self.proc_id);
+                if stop != 0 && destroy != 0 {
+                    // This is a standalone helper. If HAL cannot confirm either
+                    // operation, the callback may still own the context.
+                    eprintln!("CoreAudio teardown failed (stop {stop}, destroy {destroy})");
+                    std::process::exit(1);
+                }
+                drop(Box::from_raw(self.context));
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_and_planar_callbacks_preserve_channel_order() {
+        use ringbuf::traits::{Consumer, Producer, Split};
+        use ringbuf::HeapRb;
+
+        fn buffer(samples: &mut [f32], channels: u32) -> AudioBuffer {
+            AudioBuffer {
+                mNumberChannels: channels,
+                mDataByteSize: size_of_val(samples) as u32,
+                mData: samples.as_mut_ptr().cast(),
+            }
+        }
+
+        // Cross a scratch-block boundary in both directions.
+        let n = FRAMES as usize + 7;
+        let mut left: Vec<_> = (0..n).map(|i| i as f32).collect();
+        let mut right: Vec<_> = left.iter().map(|&v| -v).collect();
+        let mut stereo = vec![0.0; 2 * n];
+        let (mut prod, mut cons) = HeapRb::<f32>::new(2 * n).split();
+        let mut input = Context {
+            callback: Callback::Input(Box::new(move |data| {
+                assert_eq!(prod.push_slice(data), data.len())
+            })),
+            channels: 2,
+            scratch: vec![0.0; 2 * FRAMES as usize],
+        };
+        let mut output = Context {
+            callback: Callback::Output(Box::new(move |data| {
+                assert_eq!(cons.pop_slice(data), data.len())
+            })),
+            channels: 2,
+            scratch: vec![0.0; 2 * FRAMES as usize],
+        };
+        unsafe {
+            input.process(&[buffer(&mut left, 1), buffer(&mut right, 1)]);
+            output.process(&[buffer(&mut stereo, 2)]);
+        }
+        for (i, pair) in stereo.chunks_exact(2).enumerate() {
+            assert_eq!(pair, [left[i], right[i]]);
+        }
+        left.fill(0.0);
+        right.fill(0.0);
+        unsafe {
+            input.process(&[buffer(&mut stereo, 2)]);
+            output.process(&[buffer(&mut left, 1), buffer(&mut right, 1)]);
+        }
+        for i in 0..n {
+            assert_eq!([left[i], right[i]], [i as f32, -(i as f32)]);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::{Callback, DevInfo, SAMPLE_RATE};
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{BufferSize, Device, StreamConfig};
+    pub(super) fn list_devices() -> Result<Vec<DevInfo>, String> {
+        let host = cpal::default_host();
+        let mut list = Vec::new();
+        for (idx, d) in host.devices().map_err(|e| e.to_string())?.enumerate() {
+            let name = d.name().unwrap_or_else(|_| format!("Device {idx}"));
+            let in_cfg = d.default_input_config().ok();
+            let out_cfg = d.default_output_config().ok();
+            let in_ch = in_cfg.as_ref().map(|c| c.channels()).unwrap_or(0);
+            let out_ch = out_cfg.as_ref().map(|c| c.channels()).unwrap_or(0);
+            let rate = in_cfg
+                .as_ref()
+                .map(|c| c.sample_rate().0)
+                .or_else(|| out_cfg.as_ref().map(|c| c.sample_rate().0))
+                .unwrap_or(SAMPLE_RATE);
+            list.push(DevInfo {
+                index: idx,
+                name,
+                in_channels: in_ch,
+                out_channels: out_ch,
+                default_rate: rate,
+            });
+        }
+        Ok(list)
+    }
+    fn find_device(spec: &str, is_input: bool) -> Result<Device, String> {
+        let host = cpal::default_host();
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return if is_input {
+                host.default_input_device()
+                    .ok_or_else(|| "No default input device".into())
+            } else {
+                host.default_output_device()
+                    .ok_or_else(|| "No default output device".into())
+            };
+        }
+        let devs: Vec<Device> = if is_input {
+            host.input_devices().map_err(|e| e.to_string())?.collect()
+        } else {
+            host.output_devices().map_err(|e| e.to_string())?.collect()
+        };
+        let lower = trimmed.to_lowercase();
+        for d in &devs {
+            if let Ok(n) = d.name() {
+                if n.to_lowercase() == lower {
+                    return Ok(d.clone());
+                }
+            }
+        }
+        for d in &devs {
+            if let Ok(n) = d.name() {
+                if n.to_lowercase().contains(&lower) {
+                    return Ok(d.clone());
+                }
+            }
+        }
+        Err(format!(
+            "{} audio device not found: {trimmed}",
+            if is_input { "Input" } else { "Output" }
+        ))
+    }
+
+    pub(super) struct Endpoint {
+        device: Device,
+        config: StreamConfig,
+        pub name: String,
+        pub rate: u32,
+        pub channels: usize,
+    }
+
+    pub(super) fn resolve_device(spec: &str, input: bool) -> Result<Endpoint, String> {
+        let device = find_device(spec, input)?;
+        let name = device.name().unwrap_or_else(|_| spec.into());
+        let mut config = if input {
+            device.default_input_config()
+        } else {
+            device.default_output_config()
+        }
+        .map_err(|e| e.to_string())?
+        .config();
+        if !input {
+            config.channels = config.channels.min(2);
+        }
+        Ok(Endpoint {
+            device,
+            name,
+            rate: config.sample_rate.0,
+            channels: config.channels.into(),
+            config,
+        })
+    }
+
+    impl Endpoint {
+        pub(super) fn open(
+            &self,
+            callback: Callback,
+            bluetooth: bool,
+        ) -> Result<cpal::Stream, String> {
+            let mut config = self.config.clone();
+            if !bluetooth {
+                config.buffer_size = BufferSize::Fixed(256);
+            }
+            let stream = match callback {
+                Callback::Input(mut push) => self.device.build_input_stream(
+                    &config,
+                    move |data, _| push(data),
+                    |err| eprintln!("Input stream error: {err}"),
+                    None,
+                ),
+                Callback::Output(mut pull) => self.device.build_output_stream(
+                    &config,
+                    move |data, _| pull(data),
+                    |err| eprintln!("Output stream error: {err}"),
+                    None,
+                ),
+            }
+            .map_err(|e| e.to_string())?;
+            stream.play().map_err(|e| e.to_string())?;
+            Ok(stream)
+        }
     }
 }
 
 fn is_speaker_path(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("blackhole 16ch") || name.contains("crisp speaker")
+    name.contains("blackhole 16ch") || name.contains("crisp speaker") || name == TAP_UID
 }
 
 fn cmd_live(args: &Args) -> Result<ExitCode, String> {
@@ -1147,45 +1689,14 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
         return Err("Cached libdeepfilter.dylib or DeepFilterNet3_onnx.tar.gz not found".into());
     };
 
-    let in_dev = resolve_device(&args.in_device, true)?;
-    let out_dev = resolve_device(&args.out_device, false)?;
-    let in_name = in_dev.name().unwrap_or_else(|_| "Input".into());
-    let out_name = out_dev.name().unwrap_or_else(|_| "Output".into());
+    let in_dev = platform::resolve_device(&args.in_device, true)?;
+    let out_dev = platform::resolve_device(&args.out_device, false)?;
+    let (in_name, out_name) = (&in_dev.name, &out_dev.name);
+    let (in_sr, out_sr) = (in_dev.rate, out_dev.rate);
+    let (in_ch, out_ch) = (in_dev.channels, out_dev.channels);
+    let is_bt = in_sr < 44_100 || out_sr < 44_100;
 
-    let in_def = in_dev.default_input_config().map_err(|e| e.to_string())?;
-    let out_def = out_dev.default_output_config().map_err(|e| e.to_string())?;
-    let is_bt = in_def.sample_rate().0 < 44_100 || out_def.sample_rate().0 < 44_100;
-
-    let in_ranges: Vec<_> = in_dev
-        .supported_input_configs()
-        .map(|it| it.collect())
-        .unwrap_or_default();
-    let out_ranges: Vec<_> = out_dev
-        .supported_output_configs()
-        .map(|it| it.collect())
-        .unwrap_or_default();
-
-    let in_cfg = pick_f32_config(
-        in_ranges,
-        in_def.sample_rate().0,
-        in_def.channels(),
-        in_def.channels(),
-        is_bt,
-    );
-    let out_cfg = pick_f32_config(
-        out_ranges,
-        out_def.sample_rate().0,
-        out_def.channels(),
-        2,
-        is_bt,
-    );
-
-    let in_sr = in_cfg.sample_rate.0;
-    let out_sr = out_cfg.sample_rate.0;
-    let in_ch = in_cfg.channels as usize;
-    let out_ch = out_cfg.channels as usize;
-
-    let is_speaker_path = is_speaker_path(&in_name);
+    let is_speaker_path = is_speaker_path(in_name);
     let use_focus = !is_speaker_path && !args.no_focus;
 
     let mut df = DeepFilterStream::new(
@@ -1218,90 +1729,76 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let stop_in = Arc::clone(&stop);
     let over_in = Arc::clone(&in_overruns);
     let speaker_stereo = is_speaker_path && in_ch >= 2;
-    let in_stream = in_dev
-        .build_input_stream(
-            &in_cfg,
-            move |data: &[f32], _| {
-                if stop_in.load(Ordering::Relaxed) {
-                    return;
+    let _in_stream = in_dev.open(
+        Callback::Input(Box::new(move |data: &[f32]| {
+            if stop_in.load(Ordering::Relaxed) {
+                return;
+            }
+            let frames = data.len() / in_ch.max(1);
+            if in_prod.vacant_len() < frames {
+                over_in.fetch_add(1, Ordering::Relaxed);
+            }
+            if in_ch == 1 {
+                let _ = in_prod.push_slice(data);
+            } else if speaker_stereo {
+                // Speaker route: mix stereo channels 1+2 only
+                for f in 0..frames {
+                    let base = f * in_ch;
+                    let mono = 0.5 * (data[base] + data[base + 1]);
+                    let _ = in_prod.try_push(mono);
                 }
-                let frames = data.len() / in_ch.max(1);
-                if in_prod.vacant_len() < frames {
-                    over_in.fetch_add(1, Ordering::Relaxed);
-                }
-                if in_ch == 1 {
-                    let _ = in_prod.push_slice(data);
-                } else if speaker_stereo {
-                    // Speaker route: mix stereo channels 1+2 only
-                    for f in 0..frames {
-                        let base = f * in_ch;
-                        let mono = 0.5 * (data[base] + data[base + 1]);
-                        let _ = in_prod.try_push(mono);
+            } else {
+                let inv = 1.0 / (in_ch as f32);
+                for f in 0..frames {
+                    let base = f * in_ch;
+                    let mut sum = 0.0f32;
+                    for c in 0..in_ch {
+                        sum += data[base + c];
                     }
-                } else {
-                    let inv = 1.0 / (in_ch as f32);
-                    for f in 0..frames {
-                        let base = f * in_ch;
-                        let mut sum = 0.0f32;
-                        for c in 0..in_ch {
-                            sum += data[base + c];
-                        }
-                        let _ = in_prod.try_push(sum * inv);
-                    }
+                    let _ = in_prod.try_push(sum * inv);
                 }
-            },
-            |err| {
-                let _ = writeln!(io::stderr(), "Input stream error: {err}");
-            },
-            None,
-        )
-        .map_err(|e| format!("Failed to open input stream on {in_name}: {e}"))?;
+            }
+        })),
+        is_bt,
+    )?;
 
-    // Low-latency preroll: 8 ms wired (384 samples @ 48k), 30 ms Bluetooth + 12 ms fast reprime
-    let preroll_frames = ((out_sr as usize) * if is_bt { 30 } else { 8 }) / 1000;
-    let reprime_frames = ((out_sr as usize) * if is_bt { 12 } else { 8 }) / 1000;
+    // One 10 ms DSP hop (480 samples) cannot cover two 256-frame HAL callbacks.
+    // Wait for the second hop before starting or resuming playback.
+    let preroll_frames = ((out_sr as usize) * if is_bt { 30 } else { 12 }) / 1000;
+    let reprime_frames = (out_sr as usize) * 12 / 1000;
     let mut drainer = OutputDrainer::new(preroll_frames, reprime_frames);
     let mut mono_out_scratch = vec![0.0f32; 4096];
 
     let stop_out = Arc::clone(&stop);
     let under_out = Arc::clone(&out_underruns);
-    let out_stream = out_dev
-        .build_output_stream(
-            &out_cfg,
-            move |data: &mut [f32], _| {
-                if stop_out.load(Ordering::Relaxed) {
-                    data.fill(0.0);
-                    return;
-                }
-                let frames = data.len() / out_ch.max(1);
-                if mono_out_scratch.len() < frames {
-                    // Guard against unexpectedly huge HAL callback without panicking
-                    data.fill(0.0);
-                    return;
-                }
-                let mono = &mut mono_out_scratch[..frames];
-                drainer.drain_mono(&mut out_cons, mono, &under_out);
-                if out_ch == 1 {
-                    data.copy_from_slice(mono);
-                } else {
-                    for f in 0..frames {
-                        let v = mono[f];
-                        let base = f * out_ch;
-                        for c in 0..out_ch {
-                            data[base + c] = v;
-                        }
+    let _out_stream = out_dev.open(
+        Callback::Output(Box::new(move |data: &mut [f32]| {
+            if stop_out.load(Ordering::Relaxed) {
+                data.fill(0.0);
+                return;
+            }
+            let frames = data.len() / out_ch.max(1);
+            if mono_out_scratch.len() < frames {
+                // Guard against unexpectedly huge HAL callback without panicking
+                data.fill(0.0);
+                return;
+            }
+            let mono = &mut mono_out_scratch[..frames];
+            drainer.drain_mono(&mut out_cons, mono, &under_out);
+            if out_ch == 1 {
+                data.copy_from_slice(mono);
+            } else {
+                for f in 0..frames {
+                    let v = mono[f];
+                    let base = f * out_ch;
+                    for c in 0..out_ch {
+                        data[base + c] = v;
                     }
                 }
-            },
-            |err| {
-                let _ = writeln!(io::stderr(), "Output stream error: {err}");
-            },
-            None,
-        )
-        .map_err(|e| format!("Failed to open output stream on {out_name}: {e}"))?;
-
-    in_stream.play().map_err(|e| e.to_string())?;
-    out_stream.play().map_err(|e| e.to_string())?;
+            }
+        })),
+        is_bt,
+    )?;
 
     let _ = writeln!(
         io::stderr(),
@@ -1469,8 +1966,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_helper_prefers_frameworks_and_finds_resource_model() {
+        use std::fs;
+        let root = env::temp_dir().join(format!("crisp-assets-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let contents = root.join("Crisp.app/Contents");
+        let exe = contents.join("Helpers/crisp-df-native");
+        let lib = contents.join("Frameworks/libdeepfilter.dylib");
+        let fallback = contents.join("Resources/libdeepfilter.dylib");
+        let model = contents.join("Resources/DeepFilterNet3_onnx.tar.gz");
+        for path in [&exe, &lib, &fallback, &model] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+        assert_eq!(bundle_assets(Some(&exe)), (Some(lib.clone()), Some(model.clone())));
+        fs::remove_file(lib).unwrap();
+        assert_eq!(bundle_assets(Some(&exe)), (Some(fallback), Some(model)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_names_map_to_uids_and_literal_uids_are_preserved() {
+        for name in ["Crisp Mic Sink", "CRISP mic sink"] {
+            assert_eq!(device_uid(name), "app.crisp-local.driver.mic-sink");
+        }
+        for name in ["Crisp Speaker Tap", "crisp SPEAKER tap"] {
+            assert_eq!(device_uid(name), "app.crisp-local.driver.speaker-tap");
+        }
+        assert_eq!(device_uid("USB:MixedCase-42"), "USB:MixedCase-42");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_uid_is_not_a_device() {
+        assert_eq!(platform::translate_uid_to_device("app.crisp-local.nonexistent-device"), None);
+    }
+
+    #[test]
     fn caller_audio_never_uses_near_field_focus() {
         assert!(is_speaker_path("Crisp SPEAKER Tap"));
+        assert!(is_speaker_path("app.crisp-local.driver.speaker-tap"));
+        assert!(is_speaker_path("APP.CRISP-LOCAL.DRIVER.SPEAKER-TAP"));
         assert!(is_speaker_path("USB / BlackHole 16CH"));
         assert!(!is_speaker_path("Crisp Microphone"));
         assert!(!is_speaker_path("BlackHole 2ch"));

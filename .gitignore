@@ -53,4 +53,5 @@ runs/
 *.ogg
 *.pkg
 *.dmg
+dist/
 artifacts/

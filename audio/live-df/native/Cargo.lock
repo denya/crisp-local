@@ -221,6 +221,7 @@ dependencies = [
 name = "crisp-df-native"
 version = "0.1.0"
 dependencies = [
+ "coreaudio-sys",
  "cpal",
  "ctrlc",
  "hound",

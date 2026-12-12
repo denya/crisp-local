@@ -1,0 +1,19 @@
+#!/bin/sh
+# The distribution restricts installation to the current startup volume.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+driver=/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver
+chown -R root:wheel "$driver"
+chmod -R a+rX,go-w "$driver"
+
+# Enter the GUI session and drop privileges before running either alias helper.
+uid=$(stat -f %u /dev/console)
+if [ "${uid:-0}" -ge 501 ]; then
+  for helper in /Applications/Crisp.app/Contents/Helpers/crisp-mic-alias \
+                /Applications/Crisp.app/Contents/Helpers/crisp-speaker-alias; do
+    if [ -x "$helper" ]; then
+      launchctl asuser "$uid" sudo -u "#$uid" "$helper" remove || true
+    fi
+  done
+fi
+killall -9 coreaudiod || true
+exit 0

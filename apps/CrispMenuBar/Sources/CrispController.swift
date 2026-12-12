@@ -39,6 +39,7 @@ final class CrispController: ObservableObject {
         }
     }
     @Published var lastBanner: String?
+    @Published private(set) var installingDriver = false
     @Published private(set) var launchAtLogin: Bool
     @Published private(set) var references: [String] = []
     @Published private(set) var voices: [String] = []
@@ -46,6 +47,7 @@ final class CrispController: ObservableObject {
     let mic, speaker: AudioBridge
     let studio = Studio()
     let engines: Engines
+    let models: ModelManager
     private let prefsFile, launchAgentURL, crispLocalDir: URL
     private var pollTimer: Timer?
     private var settingsWindow: NSWindow?
@@ -60,9 +62,7 @@ final class CrispController: ObservableObject {
     private var repoRoot: String { engines.root }
 
     init() {
-        let bundle = Bundle.main
-        let root = (bundle.object(forInfoDictionaryKey: "CrispRepoRoot") as? String)
-            ?? bundle.bundleURL.deletingLastPathComponent().path
+        let root = Engines.runtimeRoot()
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         prefsFile = support.appendingPathComponent("Crisp Audio Setup/devices.json")
@@ -70,10 +70,19 @@ final class CrispController: ObservableObject {
         launchAgentURL = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/app.crisp-local.menubar.plist")
         launchAtLogin = fm.fileExists(atPath: launchAgentURL.path)
         engines = Engines(root: root)
+        models = ModelManager(directory: crispLocalDir, root: root)
         mic = AudioBridge(.mic, root: root)
         speaker = AudioBridge(.speaker, root: root)
-        settings = AudioSettings.load(prefsFile, root: root)
+        var saved = AudioSettings.load(prefsFile, root: root)
+        if !engines.hasAccentRuntime { saved.disable(saved.mode.model) }
+        if !engines.hasSpeakerGate || !engines.hasAccentRuntime { saved.disable(.speakerGate) }
+        if saved.backend == .werman && !engines.hasWerman { saved.backend = .deepFilter }
+        if saved.backend == .bvc && !engines.hasBVC { saved.backend = .deepFilter }
+        settings = saved
         snapshot = CoreAudioMonitor.snapshot(excludingPIDs: [])
+        models.onDelete = { [weak self] model in self?.settings.disable(model) }
+        models.beforeClearRecordings = { [weak self] in self?.studio.discardRecordings() }
+        studio.recordingsChanged = { [weak self] in self?.models.refreshSizes() }
         refreshAssets()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -126,6 +135,7 @@ final class CrispController: ObservableObject {
 
     private func reconcile() {
         guard !sleeping, !quitting else { return }
+        let settings = effectiveSettings
         for bridge in [mic, speaker] {
             let side = bridge.side
             guard installed(side) else {
@@ -153,11 +163,20 @@ final class CrispController: ObservableObject {
         }
     }
 
+    // A saved optional route must not start a downloader on launch or
+    // interrupt a call while weights are unavailable.
+    private var effectiveSettings: AudioSettings {
+        var result = settings
+        if !models.installed(result.mode.model) { result.disable(result.mode.model) }
+        if !models.installed(.speakerGate) { result.disable(.speakerGate) }
+        return result
+    }
+
     private func ensureAlias(_ side: Side) {
         guard !snapshot.hasCrispDriver, !ensuring.contains(side), Date() >= nextEnsure[side, default: .distantPast] else { return }
         ensuring.insert(side)
         nextEnsure[side] = Date().addingTimeInterval(6)
-        let command = Command(path: repoRoot + "/audio/" + side.aliasTool, args: ["ensure"])
+        let command = Command(path: engines.aliasTool(side), args: ["ensure"])
         do {
             _ = try command.start(root: repoRoot) { [weak self] line in
                 self?.lastBanner = line
@@ -169,7 +188,7 @@ final class CrispController: ObservableObject {
     }
 
     private func removeAlias(_ side: Side, sync: Bool = false) {
-        let toolPath = repoRoot + "/audio/" + side.aliasTool
+        let toolPath = engines.aliasTool(side)
         guard FileManager.default.isExecutableFile(atPath: toolPath) else { return }
         if sync {
             let process = Process()
@@ -200,6 +219,7 @@ final class CrispController: ObservableObject {
         pendingReconcile = nil
         if let pendingSettings { pendingSettings.cancel(); saveSettings() }
         pollTimer?.invalidate()
+        for model in OptionalModel.allCases { models.cancel(model) }
         studio.cancel()
         studio.stopPlayback()
         mic.stop("Off", sync: true)
@@ -214,6 +234,7 @@ final class CrispController: ObservableObject {
 
     func showSettings() {
         refreshAssets()
+        models.refreshSizes()
         if settingsWindow == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: CrispSettings(controller: self)))
             window.title = "Crisp Settings"
@@ -273,28 +294,39 @@ final class CrispController: ObservableObject {
     }
 
     func installDriver() {
-        let path = repoRoot + "/audio/driver/install.sh"
+        guard !installingDriver else { return }
+        let path = engines.driverInstaller
         guard FileManager.default.isExecutableFile(atPath: path) else {
             lastBanner = "Missing installer at " + path
             return
         }
-        for side in Side.allCases {
-            removeAlias(side, sync: true)
-        }
-        let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
-                          .replacingOccurrences(of: "\"", with: "\\\"")
+        // Pass the path as data, including spaces, quotes or backslashes.
         let script = """
-        tell application "Terminal"
-            activate
-            do script (quoted form of "\(escaped)")
-        end tell
+        on run argv
+            do shell script (quoted form of (item 1 of argv)) with administrator privileges
+        end run
         """
-        var problem: NSDictionary?
-        NSAppleScript(source: script)?.executeAndReturnError(&problem)
-        if let problem { lastBanner = problem[NSAppleScript.errorMessage] as? String ?? problem.description }
+        let command = Command(path: "/usr/bin/osascript", args: ["-e", script, path])
+        installingDriver = true
+        var failure = ""
+        do {
+            _ = try command.start(root: repoRoot) { line in
+                failure += line + "\n"
+            } onExit: { [weak self] code in
+                guard let self else { return }
+                self.installingDriver = false
+                if code == 0 { self.tick() }
+                else if !failure.contains("(-128)") {
+                    self.lastBanner = failure.isEmpty ? "Driver installation failed." : failure
+                }
+            }
+        } catch {
+            installingDriver = false
+            lastBanner = error.localizedDescription
+        }
     }
 
     func record() {
-        studio.record(root: repoRoot, settings: settings, device: resolved(.mic), directory: crispLocalDir)
+        studio.record(root: repoRoot, settings: effectiveSettings, device: resolved(.mic), directory: crispLocalDir)
     }
 }

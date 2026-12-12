@@ -9,7 +9,7 @@ This directory is an MIT-licensed C11 HAL plug-in for macOS. It links only syste
 
 Select **Crisp Microphone** and **Crisp Speaker** in the call app. Keep macOS defaults on physical devices. Sink and Tap are for the helpers. In particular, anything played to Sink can reach the call. Device separation does not cancel acoustic echo.
 
-The macOS SDK's `AudioHardwareBase.h` documents that `kAudioDevicePropertyIsHidden` removes devices from `kAudioHardwarePropertyDevices`. Both [cpal 0.15.3](https://github.com/RustAudio/cpal/blob/v0.15.3/src/host/coreaudio/macos/enumerate.rs) and [PortAudio 19.7](https://github.com/PortAudio/portaudio/blob/v19.7.0/src/hostapi/coreaudio/pa_mac_core.c#L322-L345) enumerate that list. All four endpoints therefore remain visible. Hiding the helper endpoints would require UID-based opening throughout the app and both engines.
+**Crisp Mic Sink** and **Crisp Speaker Tap** report `kAudioDevicePropertyIsHidden = 1` and cannot become default devices. CoreAudio omits them from `kAudioHardwarePropertyDevices`, so Meet, Zoom and macOS System Settings should show only **Crisp Microphone** for input and **Crisp Speaker** for output among Crisp devices. Crisp.app and `crisp-df-native` resolve the helpers by UID with `kAudioHardwarePropertyTranslateUIDToDevice`. The native engine accepts either helper name or a device UID. Clients that rely solely on enumeration, including PortAudio-based scripts, cannot discover the helpers.
 
 ## Local verification
 

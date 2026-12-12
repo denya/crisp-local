@@ -173,7 +173,17 @@ struct Command: Equatable {
                onExit: @escaping @MainActor (Int32) -> Void) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
-        process.currentDirectoryURL = URL(fileURLWithPath: root)
+        if !root.isEmpty, FileManager.default.fileExists(atPath: root) {
+            process.currentDirectoryURL = URL(fileURLWithPath: root)
+        }
+        // Optional developer engines must not fetch extra weights behind
+        // the download manager, including when restoring saved routes.
+        if args.contains("--speaker-gate") || path.contains("/live-accent/") {
+            var environment = ProcessInfo.processInfo.environment
+            environment["HF_HUB_OFFLINE"] = "1"
+            environment["TRANSFORMERS_OFFLINE"] = "1"
+            process.environment = environment
+        }
         process.arguments = args
         if let input { process.standardInput = input }
         let pipe = Pipe()
