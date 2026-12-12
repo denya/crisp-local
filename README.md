@@ -8,11 +8,31 @@
 
 No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Everything runs natively on your Mac via our own CoreAudio HAL driver (`CrispVirtualAudio.driver`), native Rust DeepFilterNet3 (`0.67 ms/frame`), SwiftUI, optional Neural Speaker Gate & cloned-voice accent, local ASR, local Ollama coaching, and an isolated offline `gbrain` archive.
 
-> **Fork highlights (`denya/crisp-local`):** See [`CHANGELOG.md`](CHANGELOG.md) for full technical benchmarks and upgrades over upstream `sliday/crisp-local` (native MIT CoreAudio HAL driver replacing BlackHole, Rust DF3 with AGC/bypass/FFT telemetry, Neural Speaker Gate, minimalist UI, and critical audio fixes), and [`audio/driver/README.md`](audio/driver/README.md) for driver signing & installation details.
+> **Fork highlights (`denya/crisp-local`):** See [`CHANGELOG.md`](CHANGELOG.md) for full technical benchmarks and upgrades over upstream `sliday/crisp-local` (standalone Apple-notarized `.pkg`/`.dmg`, native MIT CoreAudio HAL driver replacing BlackHole, direct CoreAudio Rust DF3 with AGC/bypass/FFT telemetry, Neural Speaker Gate, minimalist UI, and critical audio fixes), and [`audio/driver/README.md`](audio/driver/README.md) for driver signing & installation details.
 
 ---
 
-## Install with an AI Coding Agent
+## Download for macOS (Apple Silicon)
+
+**No Terminal, no Python, no Homebrew, no BlackHole required.** Everything for real-time noise cancellation (native Rust DeepFilterNet3 + `CrispVirtualAudio.driver`) is bundled, Developer ID signed, and **Apple-notarized**:
+
+- **[Download Crisp Local Installer (`.pkg`, 12 MB — Recommended)](https://github.com/denya/crisp-local/releases/download/v1.1.0/Crisp-Local-1.1.0-arm64.pkg)** — installs `/Applications/Crisp.app` + `CrispVirtualAudio.driver` in one click and reloads CoreAudio (no Mac reboot required).
+- **[Download Disk Image (`.dmg`, 13 MB)](https://github.com/denya/crisp-local/releases/download/v1.1.0/Crisp-Local-1.1.0-arm64.dmg)** — drag-and-drop `Crisp.app` + `Uninstall Crisp.command`.
+- **[All Releases & Checksums →](https://github.com/denya/crisp-local/releases/latest)**
+
+### Quick Start (30 seconds)
+1. Double-click **`Crisp-Local-1.1.0-arm64.pkg`** and complete the macOS installer (macOS 14.2+, Apple Silicon).
+2. Open **Crisp** from Applications (menu bar waveform icon) and allow Microphone access when prompted.
+3. In **Google Meet / Zoom / Slack**, pick:
+   - **Microphone:** `Crisp Microphone`
+   - **Speaker:** `Crisp Speaker`
+   *(Keep your macOS System Output/Input on your real headphones or MacBook speakers — Crisp tracks AirPods/USB switches automatically.)*
+
+Optional heavy models (My Voice Lock / Accent) are **never** downloaded automatically — manage or clear them anytime in **Settings (`⌘,`) → Models & Storage**.
+
+---
+
+## Install from Source with an AI Coding Agent
 
 Point any coding agent (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, etc.) at this repository with this prompt:
 

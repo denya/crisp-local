@@ -31,7 +31,7 @@ Upgraded and compiled the native Rust 48 kHz DeepFilterNet3 binary ([`audio/live
 - **Adaptive Speech-Gated AGC + Soft Limiter (`--no-agc` to disable):** smoothly lifts quiet microphones and quiet remote callers (e.g. `-46 dBFS → -22 dBFS`) strictly on speech frames (`LSNR >= 1.5 dB`) with a `0.95 * tanh(x / 0.95)` soft brickwall limiter — zero clipping and zero noise pumping.
 - **Seamless live Bypass / Pass-through (`--bypass`, `SIGUSR1` / `SIGUSR2`):** toggling Noise Cancellation OFF in `Crisp.app` switches the live bridge to clean pass-through without restarting the process, dropping PID, or breaking an active Meet/Zoom call.
 - **20 Hz 16-band Goertzel FFT Spectrum Telemetry:** emits compact `METRIC {...}` JSON lines (`inRms`, `outRms`, `lsnr`, `bypass`, 16 log-spaced `inBands` / `outBands` from 80 Hz → 12 kHz) to drive the live IN/OUT spectrograms in `Crisp.app`.
-- **Unit tested:** 6/6 Rust release tests pass (`agc`, `spectrum_meter`, `resampler`, `postprocessor`, `output_drainer`, `speaker_route_detection`).
+- **Unit tested:** 10/10 Rust release tests pass (AGC, spectrum meter, resampler, post-processor, output drainer, speaker-route detection, standalone bundle asset resolution, and hidden CoreAudio UID lookup).
 
 ---
 
@@ -65,7 +65,7 @@ Redesigned the macOS SwiftUI menu bar app ([`apps/CrispMenuBar/`](apps/CrispMenu
 
 - **Clean macOS Control Center popover (`326 px`):** removed legacy filter dropdowns (`Werman Room Focus`, `Werman Clean`, `RNNoise`), 3-band EQ, noise gate clutter, `gbrain` toggle, and `Auto-detect` checkbox from the main panel.
 - **Live 4-second scrolling IN/OUT spectrograms** on both Microphone and Speaker cards + one-click **Mic Preview** icon in the header to verify live audio without joining a call.
-- **Dedicated Settings window (`⌘,`):** three clean tabs (`Audio & Quality`, `Devices & Routing`, `Voice & Accent`) exposing real controls (Noise Reduction dB, Voice Focus, Auto Volume AGC, Native Rust DF3 vs My Voice Lock backend, one-click Crisp Audio Driver installer, experimental accent toggle).
+- **Dedicated Settings window (`⌘,`):** four clean tabs (`Audio & Quality`, `Devices & Routing`, `Voice & Accent`, `Models & Storage`) exposing real controls (Noise Reduction dB, Voice Focus, Auto Volume AGC, Native Rust DF3 vs My Voice Lock backend, one-click Crisp Audio Driver installer, experimental accent toggle, and on-demand model downloads/cleanup).
 - **Reliable `Test Mic` (Record & Listen):** native AVFoundation microphone capture with live timer, Cancel support, progress/error reporting, and A/B playback (`Play Original` / `Play Processed`) — works even without any virtual driver installed.
 
 ---
