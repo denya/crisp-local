@@ -20,6 +20,9 @@
   <choice id="driver" title="Crisp Virtual Audio" visible="false">
     <pkg-ref id="app.crisp-local.driver.pkg"/>
   </choice>
+  <pkg-ref id="app.crisp-local.menubar.pkg">
+    <must-close><app id="app.crisp-local.menubar"/></must-close>
+  </pkg-ref>
   <pkg-ref id="app.crisp-local.menubar.pkg">#app.crisp-local.menubar.pkg</pkg-ref>
   <pkg-ref id="app.crisp-local.driver.pkg">#app.crisp-local.driver.pkg</pkg-ref>
 </installer-gui-script>

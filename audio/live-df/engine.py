@@ -247,6 +247,21 @@ class AdaptiveAGC:
         self.gain = 1.0
         self._ramp = np.linspace(0.0, 1.0, FRAME_LENGTH, dtype=np.float32)[:, np.newaxis]
 
+    def reset(self) -> None:
+        self.gain = 1.0
+
+    @staticmethod
+    def soft_limit(x: np.ndarray) -> np.ndarray:
+        knee = np.float32(0.80)
+        headroom = np.float32(0.15)
+        ax = np.abs(x)
+        over = ax > knee
+        if not np.any(over):
+            return x
+        out = x.copy()
+        out[over] = np.sign(x[over]) * (knee + headroom * np.tanh((ax[over] - knee) / headroom))
+        return out.astype(np.float32, copy=False)
+
     def process(self, block: np.ndarray, lsnr_db: float) -> np.ndarray:
         rms = float(np.sqrt(np.mean(block * block) + 1e-12))
         prev = self.gain
@@ -257,16 +272,8 @@ class AdaptiveAGC:
         elif lsnr_db < 0.0 or rms < 0.0005:
             # Gentle decay toward 1.0 during non-speech / silence so noise floor never drifts up
             self.gain = prev + 0.005 * (1.0 - prev)
-        g = prev + (self.gain - prev) * self._ramp
-        out = block * g
-        # Continuous C1 soft-knee limiter above 0.85 (no frame step discontinuity)
-        knee, headroom = 0.85, 0.13
-        mag = np.abs(out)
-        over = mag > knee
-        if np.any(over):
-            out = out.copy()
-            out[over] = np.sign(out[over]) * (knee + headroom * np.tanh((mag[over] - knee) / headroom))
-        return out.astype(np.float32, copy=False)
+        g = prev + (self.gain - prev) * self._ramp[: block.shape[0]]
+        return self.soft_limit((block * g).astype(np.float32, copy=False))
 
 
 class SpectrumMeter:
@@ -597,7 +604,8 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
     frame_times_ms = np.empty(total_frames, dtype=np.float64)
     use_focus = not bool(getattr(args, "no_focus", False))
-    agc = None if bool(getattr(args, "no_agc", False)) else AdaptiveAGC()
+    use_agc = bool(args.agc) if getattr(args, "agc", None) is not None else False
+    agc = AdaptiveAGC() if use_agc else None
     speaker_gate = None
     if getattr(args, "speaker_gate", False):
         from speaker_gate import NeuralSpeakerGate
@@ -826,8 +834,10 @@ def cmd_live(args: argparse.Namespace) -> int:
             reprime_frames=int(out_sr * reprime_sec),
         )
 
-        use_agc = not bool(getattr(args, "no_agc", False))
+        use_agc = True if getattr(args, "agc", None) is None else bool(args.agc)
         agc = AdaptiveAGC() if use_agc else None
+        fade = np.linspace(0.0, 1.0, FRAME_LENGTH, dtype=np.float32)[:, np.newaxis]
+        was_bypass = bypass_flag[0]
         speaker_gate = None
         if getattr(args, "speaker_gate", False):
             from speaker_gate import NeuralSpeakerGate
@@ -910,14 +920,28 @@ def cmd_live(args: argparse.Namespace) -> int:
                     t0 = time.perf_counter()
                     is_bypass = bypass_flag[0]
                     if is_bypass:
-                        enh_48k = frame_48k.copy()
+                        if not was_bypass:
+                            enh_48k, lsnr = df.process_interleaved_frame(frame_48k)
+                            if agc is not None:
+                                enh_48k = agc.process(enh_48k, lsnr)
+                            enh_48k = (enh_48k * (1.0 - fade) + frame_48k * fade).astype(np.float32)
+                        else:
+                            enh_48k = frame_48k.copy()
                         lsnr = 0.0
                     else:
+                        if was_bypass:
+                            for _ in range(3):
+                                df.process_interleaved_frame(z)
+                            if agc is not None:
+                                agc.reset()
                         enh_48k, lsnr = df.process_interleaved_frame(frame_48k)
                         if agc is not None:
                             enh_48k = agc.process(enh_48k, lsnr)
                         if speaker_gate is not None:
                             enh_48k = speaker_gate.process_frame(enh_48k, lsnr, sync=False)
+                        if was_bypass:
+                            enh_48k = (frame_48k * (1.0 - fade) + enh_48k * fade).astype(np.float32)
+                    was_bypass = is_bypass
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     np.clip(enh_48k, -1.0, 1.0, out=enh_48k)
                     out_chunk = out_resampler.process(enh_48k)
@@ -982,7 +1006,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--atten-lim", type=float, default=100.0, help="Max noise attenuation in dB (default: 100 = full)")
     ap.add_argument("--post-filter-beta", type=float, default=0.02, help="Post-filter strength (0.0 disables, default: 0.02)")
     ap.add_argument("--no-focus", action="store_true", help="Disable near-field voice focus (pure DeepFilterNet3 + residual gate)")
-    ap.add_argument("--no-agc", action="store_true", help="Disable adaptive speech-gated automatic gain control")
+    ap.add_argument("--agc", dest="agc", action="store_true", default=None, help="Enable adaptive speech-gated automatic gain control")
+    ap.add_argument("--no-agc", dest="agc", action="store_false", help="Disable adaptive speech-gated automatic gain control")
     ap.add_argument("--bypass", action="store_true", help="Start in clean pass-through bypass mode (toggle live via SIGUSR1/SIGUSR2)")
     ap.add_argument("--speaker-gate", action="store_true", help="Enable Neural Speaker Gate (My Voice Lock via CAMPPlus voiceprint)")
     ap.add_argument("--voice-profile", default=None, help="Path to 192-d speaker voiceprint .npy (default: audio/live-df/voiceprint.npy)")

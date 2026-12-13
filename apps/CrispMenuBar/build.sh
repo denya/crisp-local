@@ -6,7 +6,7 @@ ROOT=$(CDPATH='' cd -- "$DIR/../.." && pwd)
 OUT=${CRISP_BUILD_DIR:-$ROOT}
 SIGN_ID=${CRISP_SIGN_IDENTITY:--}
 RELEASE=${CRISP_RELEASE:-0}
-VERSION=1.1.0
+VERSION=1.2.0
 usage() {
   echo "Usage: $0 [--release] [--version X.Y.Z] [--sign IDENTITY]" >&2
   exit 64
@@ -37,7 +37,7 @@ DF="$ROOT/audio/live-df"
 NATIVE="$DF/native/target/release/crisp-df-native"
 if [ "$RELEASE" = 1 ] || [ ! -x "$NATIVE" ] || [ "$DF/native/src/main.rs" -nt "$NATIVE" ] ||
    [ "$DF/native/Cargo.toml" -nt "$NATIVE" ] || [ "$DF/native/Cargo.lock" -nt "$NATIVE" ]; then
-  CRISP_RELEASE="$RELEASE" PATH="/opt/homebrew/bin:$PATH" "$DF/native/build.sh"
+  CRISP_RELEASE="$RELEASE" MACOSX_DEPLOYMENT_TARGET=14.2 PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" "$DF/native/build.sh"
 fi
 cp "$NATIVE" "$HELPERS/"
 copy_asset() {
@@ -63,38 +63,42 @@ build_alias "$ROOT/audio/live-mic/src/alias.m" crisp-mic-alias
 build_alias "$ROOT/audio/live-speaker/alias.m" crisp-speaker-alias
 
 DRIVER=CrispVirtualAudio.driver
-"$ROOT/audio/driver/build.sh" --sign "$SIGN_ID"
+CRISP_DRIVER_VERSION="$VERSION" "$ROOT/audio/driver/build.sh" --sign "$SIGN_ID"
 ditto --noextattr --norsrc "$ROOT/audio/driver/.build/$DRIVER" "$RES/$DRIVER"
 codesign --verify --strict --deep "$RES/$DRIVER"
+for key in CFBundleVersion CFBundleShortVersionString; do
+  [ "$(plutil -extract "$key" raw "$RES/$DRIVER/Contents/Info.plist")" = "$VERSION" ] || exit 1
+done
 
 cat > "$RES/install-driver.sh" <<'INSTALL'
 #!/bin/sh
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ "$(id -u)" -eq 0 ] || { echo "Use Install Crisp Audio Driver in Settings." >&2; exit 1; }
 cd "$(dirname "$0")"
 bundle=CrispVirtualAudio.driver
 hal=/Library/Audio/Plug-Ins/HAL
 codesign --verify --strict --deep "$bundle"
 echo "Installing the Crisp driver will briefly interrupt audio on this Mac."
-sudo mkdir -p "$hal"
-stage=$(sudo mktemp -d "$hal/.crisp.XXXXXXXX")
+mkdir -p "$hal"
+stage=$(mktemp -d "$hal/.crisp.XXXXXXXX")
 cleanup() {
-  if [ ! -e "$hal/$bundle" ] && sudo test -e "$stage/previous"; then
-    sudo mv "$stage/previous" "$hal/$bundle" || return 1
+  if [ ! -e "$hal/$bundle" ] && test -e "$stage/previous"; then
+    mv "$stage/previous" "$hal/$bundle" || return 1
   fi
-  sudo rm -rf "$stage"
+  rm -rf "$stage"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-sudo ditto "$bundle" "$stage/$bundle"
-sudo chown -R root:wheel "$stage/$bundle"
-sudo chmod -R a+rX,go-w "$stage/$bundle"
-sudo codesign --verify --strict --deep "$stage/$bundle"
+ditto "$bundle" "$stage/$bundle"
+chown -R root:wheel "$stage/$bundle"
+chmod -R a+rX,go-w "$stage/$bundle"
+codesign --verify --strict --deep "$stage/$bundle"
 if [ -e "$hal/$bundle" ]; then
-  sudo mv "$hal/$bundle" "$stage/previous"
+  mv "$hal/$bundle" "$stage/previous"
 fi
-sudo mv "$stage/$bundle" "$hal/$bundle"
-sudo killall -9 coreaudiod || true
+mv "$stage/$bundle" "$hal/$bundle"
+killall -9 coreaudiod || echo "Restart the Mac to finish setup." >&2
 echo "Crisp driver installed."
 INSTALL
 cat > "$RES/uninstall-driver.sh" <<'UNINSTALL'
@@ -110,9 +114,6 @@ fi
 UNINSTALL
 chmod 755 "$RES/install-driver.sh" "$RES/uninstall-driver.sh"
 
-# Keep the Python compatibility resources for checkout-based development.
-cp "$ROOT/extension/icons/crisp-128.png" "$APP/Contents/Resources/Crisp.png"
-sips -s format icns -z 512 512 "$ROOT/extension/icons/crisp-128.png" --out "$APP/Contents/Resources/Crisp.icns" >/dev/null
 # Keep a parse-checked fallback in the signed bundle. A concurrent edit of the
 # checkout should not take a working call route down on the next launch.
 DF_BACKUP="$APP/Contents/Resources/df_runtime.py"
@@ -245,14 +246,21 @@ valid_python "$APP/Contents/Resources/live_controls.py"
 
 ARCH=$(uname -m)
 echo "Compiling Crisp.app (${ARCH} SwiftUI + CoreAudio)..."
-mkdir -p /tmp/crisp-swift-cache
+SWIFT_CACHE="$DIR/.build/swift-cache"
+mkdir -p "$SWIFT_CACHE"
 # Checkout-based builds also use these tools from their original locations.
 if [ "$RELEASE" != 1 ]; then
   make -s -C "$ROOT/audio/live-mic" .build/crisp-mic-alias
   "$ROOT/audio/live-speaker/speaker-alias" build
 fi
+SWIFT_PREFIX_FLAGS=
+if [ "$RELEASE" = 1 ]; then
+  SWIFT_PREFIX_FLAGS="-file-prefix-map $ROOT=/crisp"
+fi
+# shellcheck disable=SC2086
 swiftc -O -warnings-as-errors -parse-as-library \
-  -module-cache-path /tmp/crisp-swift-cache \
+  -module-cache-path "$SWIFT_CACHE" \
+  $SWIFT_PREFIX_FLAGS \
   -target "${ARCH}-apple-macosx14.2" \
   -framework AppKit \
   -framework SwiftUI \
@@ -275,11 +283,10 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Crisp Local</string>
   <key>CFBundleDisplayName</key><string>Crisp Local</string>
-  <key>CFBundleIconFile</key><string>Crisp</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>LSUIElement</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Crisp opens Terminal to install the Crisp Audio Driver when you click Install in Settings.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Crisp Local opens an administrator prompt to install the Crisp Audio Driver when you click Install in Settings.</string>
   <key>NSMicrophoneUsageDescription</key><string>Crisp Local processes your selected physical microphone locally on this Mac to remove background noise for your virtual Crisp Microphone.</string>
 </dict>
 </plist>

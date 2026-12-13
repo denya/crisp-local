@@ -1,6 +1,6 @@
 [package]
 name = "crisp-df-native"
-version = "0.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Crisp Local native Rust 48 kHz DeepFilterNet3 real-time CoreAudio engine"
 

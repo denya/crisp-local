@@ -2,10 +2,11 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::{c_char, c_float, c_void, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,8 +80,31 @@ impl AdaptiveAgc {
         }
     }
 
+    fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    #[inline]
+    fn soft_limit(x: f32) -> f32 {
+        // C1-continuous knee at 0.80 asymptotically approaching 0.95 (no frame-boundary step)
+        const KNEE: f32 = 0.80;
+        const HEADROOM: f32 = 0.15;
+        let ax = x.abs();
+        if ax > KNEE {
+            x.signum() * (KNEE + HEADROOM * ((ax - KNEE) / HEADROOM).tanh())
+        } else {
+            x
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     fn apply(&mut self, buf: &mut [f32; FRAME_LEN], lsnr_db: f32) {
+        self.apply_gated(buf, lsnr_db, false);
+    }
+
+    #[inline]
+    fn apply_gated(&mut self, buf: &mut [f32; FRAME_LEN], lsnr_db: f32, gate_open: bool) {
         let rms = PostProcessor::rms(buf);
         let prev = self.gain;
         if lsnr_db >= 1.5 && rms >= 0.0015 {
@@ -88,20 +112,16 @@ impl AdaptiveAgc {
             let coeff = if desired < prev { 0.08 } else { 0.04 };
             self.gain = prev + coeff * (desired - prev);
         } else if lsnr_db < 0.0 || rms < 0.0005 {
-            self.gain = prev + 0.005 * (1.0 - prev);
+            // Relax attenuation back toward unity only once the noise gate has closed
+            // so quiet speech tails after a loud peak never pump upward.
+            let delta = 1.0 - prev;
+            let relax = if gate_open { delta.min(0.0) } else { delta };
+            self.gain = prev + 0.005 * relax;
         }
         let delta = self.gain - prev;
-        // Continuous C1 soft-knee limiter above 0.85 (zero frame step discontinuity)
-        const KNEE: f32 = 0.85;
-        const HEADROOM: f32 = 0.13;
         for i in 0..FRAME_LEN {
             let v = buf[i] * (prev + delta * self.ramp[i]);
-            let a = v.abs();
-            buf[i] = if a > KNEE {
-                v.signum() * (KNEE + HEADROOM * ((a - KNEE) / HEADROOM).tanh())
-            } else {
-                v
-            };
+            buf[i] = Self::soft_limit(v);
         }
     }
 }
@@ -183,7 +203,7 @@ fn promote_dsp_thread_qos() {
 type FnDfCreate = unsafe extern "C" fn(*const c_char, c_float, *const c_char) -> *mut c_void;
 type FnDfGetFrameLength = unsafe extern "C" fn(*mut c_void) -> usize;
 type FnDfProcessFrame = unsafe extern "C" fn(*mut c_void, *mut c_float, *mut c_float) -> c_float;
-type FnDfSetPostFilterBeta = unsafe extern "C" fn(*mut c_void, c_float);
+type FnDfSetFloat = unsafe extern "C" fn(*mut c_void, c_float);
 type FnDfFree = unsafe extern "C" fn(*mut c_void);
 
 struct DfLib {
@@ -191,7 +211,8 @@ struct DfLib {
     df_create: FnDfCreate,
     df_get_frame_length: FnDfGetFrameLength,
     df_process_frame: FnDfProcessFrame,
-    df_set_post_filter_beta: FnDfSetPostFilterBeta,
+    df_set_post_filter_beta: FnDfSetFloat,
+    df_set_atten_lim: FnDfSetFloat,
     df_free: FnDfFree,
 }
 
@@ -203,7 +224,7 @@ impl DfLib {
             lib.get(b"df_get_frame_length\0").map_err(|e| e.to_string())?;
         let df_process_frame: Symbol<FnDfProcessFrame> =
             lib.get(b"df_process_frame\0").map_err(|e| e.to_string())?;
-        let df_set_post_filter_beta: Symbol<FnDfSetPostFilterBeta> =
+        let df_set_post_filter_beta: Symbol<FnDfSetFloat> =
             lib.get(b"df_set_post_filter_beta\0").map_err(|e| e.to_string())?;
         let df_free: Symbol<FnDfFree> = lib.get(b"df_free\0").map_err(|e| e.to_string())?;
         Ok(Self {
@@ -211,6 +232,7 @@ impl DfLib {
             df_get_frame_length: *df_get_frame_length,
             df_process_frame: *df_process_frame,
             df_set_post_filter_beta: *df_set_post_filter_beta,
+            df_set_atten_lim: *lib.get(b"df_set_atten_lim\0").map_err(|e| e.to_string())?,
             df_free: *df_free,
             _lib: lib,
         })
@@ -249,6 +271,16 @@ impl PostProcessor {
             ring_idx: 0,
             ramp,
         }
+    }
+
+    fn reset(&mut self, history_rms: [f32; 3]) {
+        let focus = self.focus;
+        *self = Self::new(focus);
+        self.in_rms_ring = history_rms;
+    }
+
+    fn gate_open(&self) -> bool {
+        self.res_hold > 0 || self.res_gain > 0.5
     }
 
     #[inline]
@@ -296,7 +328,7 @@ impl PostProcessor {
             if speech_like && self.nf_env > self.nf_voice_ref {
                 self.nf_voice_ref = (self.nf_voice_ref + 0.08 * (self.nf_env - self.nf_voice_ref)).min(0.22);
             } else {
-                self.nf_voice_ref *= 0.9988;
+                self.nf_voice_ref *= 0.996; // ~2.5 s time constant at 10 ms/frame
             }
             if self.nf_voice_ref > 0.015 {
                 let thresh = self.nf_voice_ref * 0.26;
@@ -466,8 +498,9 @@ impl Biquad {
 
 struct StreamingResampler {
     passthrough: bool,
-    step: f64,
-    phase: f64,
+    in_sr: u64,
+    out_sr: u64,
+    phase_num: u64,
     hist: [f32; 3],
     lpf: Option<[Biquad; 2]>, // 4th-order Butterworth cascade when downsampling
     scratch: Vec<f32>,
@@ -475,6 +508,7 @@ struct StreamingResampler {
 
 impl StreamingResampler {
     fn new(in_sr: u32, out_sr: u32) -> Self {
+        assert!(in_sr > 0 && out_sr > 0, "sample rates must be non-zero");
         let passthrough = in_sr == out_sr;
         let lpf = if !passthrough && out_sr < in_sr {
             let cutoff = 0.90 * (out_sr as f64) / (in_sr as f64);
@@ -487,8 +521,9 @@ impl StreamingResampler {
         };
         Self {
             passthrough,
-            step: (in_sr as f64) / (out_sr as f64),
-            phase: 0.0,
+            in_sr: in_sr as u64,
+            out_sr: out_sr as u64,
+            phase_num: 0,
             hist: [0.0; 3],
             lpf,
             scratch: Vec::with_capacity(2048),
@@ -518,16 +553,19 @@ impl StreamingResampler {
         }
 
         let n_new = input.len();
-        let n_new_f = n_new as f64;
-        if self.phase >= n_new_f {
-            self.phase -= n_new_f;
+        let n_ticks = (n_new as u64) * self.out_sr;
+        if self.phase_num >= n_ticks {
+            self.phase_num -= n_ticks;
             let len = self.scratch.len();
             self.hist.copy_from_slice(&self.scratch[len - 3..len]);
             return;
         }
 
-        let mut pos = self.phase;
-        while pos < n_new_f {
+        // Integer-tick phase progression guarantees exact continuity across any chunk split
+        // and extreme rate ratios (e.g. 8 kHz HFP <-> 48 kHz, 192 kHz DAC <-> 48 kHz).
+        let mut ticks = self.phase_num;
+        while ticks < n_ticks {
+            let pos = (ticks as f64) / (self.out_sr as f64);
             let shifted = pos + 1.0;
             let idx = (shifted.floor() as usize).min(n_new);
             let t = ((shifted - (idx as f64)) as f32).clamp(0.0, 1.0);
@@ -543,9 +581,9 @@ impl StreamingResampler {
                     + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
                     + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
             out.push(y);
-            pos += self.step;
+            ticks += self.in_sr;
         }
-        self.phase = pos - n_new_f;
+        self.phase_num = ticks - n_ticks;
         let len = self.scratch.len();
         self.hist.copy_from_slice(&self.scratch[len - 3..len]);
     }
@@ -749,8 +787,9 @@ struct Args {
     atten_lim: f32,
     post_filter_beta: f32,
     no_focus: bool,
-    no_agc: bool,
+    agc: Option<bool>,
     bypass: bool,
+    controls: bool,
     lib_path: Option<PathBuf>,
     model_path: Option<PathBuf>,
 }
@@ -779,8 +818,10 @@ fn parse_args() -> Result<Args, String> {
             "--list-devices" => a.list_devices = true,
             "--benchmark" => a.benchmark = true,
             "--live" => a.live = true,
+            "--controls" => a.controls = true,
             "--no-focus" => a.no_focus = true,
-            "--no-agc" => a.no_agc = true,
+            "--agc" => a.agc = Some(true),
+            "--no-agc" => a.agc = Some(false),
             "--bypass" => a.bypass = true,
             "--input" => a.input = Some(PathBuf::from(next(&mut i, "--input")?)),
             "--output" => a.output = Some(PathBuf::from(next(&mut i, "--output")?)),
@@ -818,6 +859,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if !(a.check || a.list_devices || a.benchmark || a.live) {
         return Err("Specify one of --check, --list-devices, --benchmark, or --live".into());
+    }
+    if !a.atten_lim.is_finite() || !a.post_filter_beta.is_finite() {
+        return Err("Invalid non-finite filter parameter".into());
     }
     Ok(a)
 }
@@ -952,30 +996,47 @@ fn cmd_benchmark(args: &Args) -> Result<ExitCode, String> {
     let spec = reader.spec();
     let orig_sr = spec.sample_rate;
     let ch = spec.channels as usize;
-    let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
-        hound::SampleFormat::Int => {
-            let max_v = ((1i64 << (spec.bits_per_sample - 1)) as f32).max(1.0);
-            reader
-                .samples::<i32>()
-                .map(|s| (s.unwrap_or(0) as f32) / max_v)
-                .collect()
+    if !(8000..=384000).contains(&orig_sr) || ch == 0 || reader.duration() == 0 {
+        return Err("Empty recording or unsupported WAV sample rate".into());
+    }
+    if !(1..=32).contains(&spec.bits_per_sample) {
+        return Err("Unsupported WAV bit depth".into());
+    }
+    let mut mono_orig = Vec::new();
+    let mut sum = 0.0;
+    let mut channel = 0;
+    let mut append = |sample: f32| {
+        sum += clean_sample(sample);
+        channel += 1;
+        if channel == ch {
+            mono_orig.push(sum / ch as f32);
+            sum = 0.0;
+            channel = 0;
         }
     };
-    let n_orig_frames = raw.len() / ch.max(1);
-    let mut mono_orig = Vec::with_capacity(n_orig_frames);
-    for i in 0..n_orig_frames {
-        let mut sum = 0.0f32;
-        for c in 0..ch {
-            sum += raw[i * ch + c];
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            for sample in reader.samples::<f32>() {
+                append(sample.map_err(|e| format!("Read WAV: {e}"))?);
+            }
         }
-        mono_orig.push(sum / (ch as f32));
+        hound::SampleFormat::Int => {
+            let scale = (1u32 << (spec.bits_per_sample - 1)) as f32;
+            for sample in reader.samples::<i32>() {
+                append(sample.map_err(|e| format!("Read WAV: {e}"))? as f32 / scale);
+            }
+        }
+    }
+    if channel != 0 || mono_orig.len() != reader.duration() as usize {
+        return Err("Incomplete WAV frame".into());
     }
 
     let mut audio_48k = Vec::new();
     let mut res = StreamingResampler::new(orig_sr, SAMPLE_RATE);
     res.process(&mono_orig, &mut audio_48k);
-    let n_samples = audio_48k.len();
+    // Bound floating-point drift at fractional ratios (e.g. 44.1 kHz).
+    let n_samples = (mono_orig.len() * SAMPLE_RATE as usize).div_ceil(orig_sr as usize);
+    audio_48k.resize(n_samples, 0.0);
     let duration_sec = (n_samples as f64) / (SAMPLE_RATE as f64);
 
     // Warmup disposable stream
@@ -1010,14 +1071,15 @@ fn cmd_benchmark(args: &Args) -> Result<ExitCode, String> {
 
     let mut in_f = [0.0f32; FRAME_LEN];
     let mut out_f = [0.0f32; FRAME_LEN];
-    let mut agc = if args.no_agc { None } else { Some(AdaptiveAgc::new()) };
+    // Preserve benchmark parity by default; pass --agc to measure with AGC enabled.
+    let mut agc = if args.agc.unwrap_or(false) { Some(AdaptiveAgc::new()) } else { None };
     for i in 0..total_frames {
         let s = i * FRAME_LEN;
         in_f.copy_from_slice(&padded[s..s + FRAME_LEN]);
         let t0 = Instant::now();
         let lsnr = df.process_mono(&in_f, &mut out_f, 0);
         if let Some(ref mut a) = agc {
-            a.apply(&mut out_f, lsnr);
+            a.apply_gated(&mut out_f, lsnr, df.post[0].gate_open());
         }
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
         if i < input_frames {
@@ -1032,7 +1094,25 @@ fn cmd_benchmark(args: &Args) -> Result<ExitCode, String> {
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(&out_path, out_spec).map_err(|e| e.to_string())?;
+    // Refuse to overwrite the input, including a symlink or hard link to it.
+    #[cfg(unix)]
+    if let Ok(out) = out_path.metadata() {
+        use std::os::unix::fs::MetadataExt;
+        let src = in_path.metadata().map_err(|e| e.to_string())?;
+        if (src.dev(), src.ino()) == (out.dev(), out.ino()) {
+            return Err("Choose a separate output WAV file".into());
+        }
+    }
+    if out_path.is_symlink() { return Err("Choose a regular output WAV file".into()); }
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&out_path).map_err(|e| format!("Create WAV: {e}"))?;
+    let mut writer = hound::WavWriter::new(io::BufWriter::new(file), out_spec).map_err(|e| e.to_string())?;
     for &sample in &enh_padded[ALGO_DELAY_SAMPLES..ALGO_DELAY_SAMPLES + n_samples] {
         let q = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         writer.write_sample(q).map_err(|e| e.to_string())?;
@@ -1294,7 +1374,7 @@ mod platform {
         let id = find_id(spec.trim(), input)
             .ok_or_else(|| format!("{direction} audio device not found: {spec}"))?;
         let name = name(id).unwrap_or_else(|| spec.to_owned());
-        let rate = rate(id).ok_or_else(|| format!("Cannot read sample rate on {name}"))?;
+        let rate = rate(id).filter(|hz| (8000..=384000).contains(hz)).ok_or_else(|| format!("Cannot read sample rate on {name}"))?;
         let channels = channels(id, input)
             .filter(|&n| n > 0)
             .ok_or_else(|| format!("No {direction} channels on {name}"))?;
@@ -1310,6 +1390,9 @@ mod platform {
             } else {
                 fmt.mChannelsPerFrame
             };
+            if fmt.mSampleRate.round() != rate as f64 {
+                return Err(format!("Sample rate changed on {name}; reconnecting"));
+            }
             if fmt.mFormatID != kAudioFormatLinearPCM
                 || fmt.mBitsPerChannel != 32
                 || fmt.mFormatFlags & (kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian)
@@ -1343,6 +1426,15 @@ mod platform {
 
     impl Context {
         unsafe fn process(&mut self, buffers: &[AudioBuffer]) {
+            // A format switch can invalidate the layout between callbacks.
+            // Never leave stale samples in a rejected output buffer.
+            if matches!(self.callback, Callback::Output(_)) {
+                for b in buffers {
+                    if !b.mData.is_null() {
+                        ptr::write_bytes(b.mData.cast::<u8>(), 0, b.mDataByteSize as usize);
+                    }
+                }
+            }
             let mut channels = 0usize;
             let mut frames = None;
             for b in buffers {
@@ -1437,6 +1529,11 @@ mod platform {
     }
 
     impl Device {
+        pub(super) fn current(&self, input: bool) -> bool {
+            alive(self.id) && rate(self.id) == Some(self.rate)
+                && channels(self.id, input).map(usize::from) == Some(self.channels)
+        }
+
         pub(super) fn open(&self, callback: Callback, bluetooth: bool) -> Result<Stream, String> {
             unsafe {
                 if !bluetooth || property::<u32>(self.id, kAudioDevicePropertyIsHidden) == Some(1) {
@@ -1494,6 +1591,28 @@ mod platform {
                 drop(Box::from_raw(self.context));
             }
         }
+    }
+
+    #[test]
+    fn multichannel_groups_and_invalid_output() {
+        let mut ctx = Context {
+            callback: Callback::Output(Box::new(|block| {
+                for (i, sample) in block.iter_mut().enumerate() { *sample = i as f32 + 1.0; }
+            })),
+            channels: 3,
+            scratch: vec![0.0; 3 * FRAMES as usize],
+        };
+        let mut pair = [9.0f32; 4];
+        let mut mono = [9.0f32; 2];
+        let buffers = [
+            AudioBuffer { mNumberChannels: 2, mDataByteSize: 16, mData: pair.as_mut_ptr().cast() },
+            AudioBuffer { mNumberChannels: 1, mDataByteSize: 8, mData: mono.as_mut_ptr().cast() },
+        ];
+        unsafe { ctx.process(&buffers); }
+        assert_eq!(pair, [1., 2., 4., 5.]);
+        assert_eq!(mono, [3., 6.]);
+        unsafe { ctx.process(&buffers[..1]); }
+        assert_eq!(pair, [0.; 4]);
     }
 
     #[test]
@@ -1681,6 +1800,59 @@ fn is_speaker_path(name: &str) -> bool {
     name.contains("blackhole 16ch") || name.contains("crisp speaker") || name == TAP_UID
 }
 
+fn clean_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+#[derive(serde::Deserialize)]
+struct Controls {
+    strength: f32,
+    focus: bool,
+    agc: bool,
+}
+
+impl Controls {
+    fn parse(line: &str) -> Option<Self> {
+        let mix: Self = serde_json::from_str(line).ok()?;
+        (20.0..=100.0).contains(&mix.strength).then_some(mix)
+    }
+}
+
+// One heartbeat per side, independent of signal amplitude and DSP telemetry.
+#[derive(Default)]
+struct Heartbeat {
+    input: AtomicBool,
+    output: AtomicBool,
+    input_frames: AtomicUsize,
+    output_frames: AtomicUsize,
+}
+
+impl Heartbeat {
+    // A single HAL block plus one DSP hop must fit below the drift limit.
+    // Otherwise large USB/HFP quanta trigger trimming on every callback.
+    fn trim_limits(&self, input: usize, output: usize, bt: bool) -> (usize, usize) {
+        let ms = if bt { 90 } else { 45 };
+        let in_block = self.input_frames.load(Ordering::Relaxed);
+        let out_block = self.output_frames.load(Ordering::Relaxed);
+        let in_limit = (input * ms / 1000).max(in_block + input / 100);
+        let out_limit = (output * ms / 1000).max(out_block.max(in_block * output / input) + output / 100);
+        (in_limit, out_limit)
+    }
+
+    fn take(&self) -> bool {
+        let input = self.input.swap(false, Ordering::Relaxed);
+        let output = self.output.swap(false, Ordering::Relaxed);
+        input && output
+    }
+}
+
+fn crossfade(from: &[f32; FRAME_LEN], to: &mut [f32; FRAME_LEN]) {
+    for (i, sample) in to.iter_mut().enumerate() {
+        let w = i as f32 / (FRAME_LEN - 1) as f32;
+        *sample = from[i] * (1.0 - w) + *sample * w;
+    }
+}
+
 fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     install_bypass_signals(args.bypass);
     let (Some(lib_path), Some(model_path)) =
@@ -1710,8 +1882,9 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     df.warmup(10);
 
     // Wait-free lock-free SPSC ring buffers: zero mutexes in CoreAudio HAL callbacks
-    let in_cap = ((in_sr as usize) * if is_bt { 200 } else { 100 } / 1000).max(2048);
-    let out_cap = ((out_sr as usize) * if is_bt { 200 } else { 100 } / 1000).max(2048);
+    let in_cap = ((in_sr as usize) * if is_bt { 200 } else { 100 } / 1000).max(8192);
+    let out_cap = ((out_sr as usize) * if is_bt { 200 } else { 100 } / 1000).max(8192);
+    let out_cap = out_cap.max(4096 * out_sr as usize / in_sr as usize + out_sr as usize / 50);
     let (mut in_prod, mut in_cons) = HeapRb::<f32>::new(in_cap).split();
     let (mut out_prod, mut out_cons) = HeapRb::<f32>::new(out_cap).split();
 
@@ -1726,6 +1899,9 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
         });
     }
 
+    let pulse = Arc::new(Heartbeat::default());
+    let pulse_in = pulse.clone();
+    let pulse_out = pulse.clone();
     let stop_in = Arc::clone(&stop);
     let over_in = Arc::clone(&in_overruns);
     let speaker_stereo = is_speaker_path && in_ch >= 2;
@@ -1735,6 +1911,10 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                 return;
             }
             let frames = data.len() / in_ch.max(1);
+            if frames != 0 {
+                pulse_in.input_frames.store(frames, Ordering::Relaxed);
+                pulse_in.input.store(true, Ordering::Relaxed);
+            }
             if in_prod.vacant_len() < frames {
                 over_in.fetch_add(1, Ordering::Relaxed);
             }
@@ -1778,22 +1958,17 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                 return;
             }
             let frames = data.len() / out_ch.max(1);
-            if mono_out_scratch.len() < frames {
-                // Guard against unexpectedly huge HAL callback without panicking
-                data.fill(0.0);
-                return;
+            if frames != 0 {
+                pulse_out.output_frames.store(frames, Ordering::Relaxed);
+                pulse_out.output.store(true, Ordering::Relaxed);
             }
-            let mono = &mut mono_out_scratch[..frames];
-            drainer.drain_mono(&mut out_cons, mono, &under_out);
-            if out_ch == 1 {
-                data.copy_from_slice(mono);
-            } else {
-                for f in 0..frames {
-                    let v = mono[f];
-                    let base = f * out_ch;
-                    for c in 0..out_ch {
-                        data[base + c] = v;
-                    }
+            for block in data.chunks_mut(mono_out_scratch.len() * out_ch) {
+                let mono = &mut mono_out_scratch[..block.len() / out_ch];
+                drainer.drain_mono(&mut out_cons, mono, &under_out);
+                for (frame, sample) in block.chunks_exact_mut(out_ch).zip(mono) {
+                    // A multichannel interface may have independent monitor buses.
+                    frame.fill(0.0);
+                    frame[..out_ch.min(2)].fill(*sample);
                 }
             }
         })),
@@ -1818,20 +1993,59 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let mut total_ms: f64 = 0.0;
     let mut last_status = Instant::now();
     let mut last_metric = Instant::now();
-    let use_agc = !args.no_agc;
-    let mut agc = if use_agc { Some(AdaptiveAgc::new()) } else { None };
+    let mut agc = args.agc.unwrap_or(true).then(AdaptiveAgc::new);
     let meter = SpectrumMeter16::new();
     let mut prev_bypass = args.bypass;
+    let mut history = [[0.0; FRAME_LEN]; ALGO_DELAY_SAMPLES / FRAME_LEN];
+    let (control_tx, control_rx) = mpsc::channel();
+    if args.controls {
+        let parent_stop = stop.clone();
+        thread::spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if let Some(mix) = Controls::parse(&line) {
+                    if control_tx.send(mix).is_err() { return; }
+                }
+            }
+            // Parent exited or closed this route.
+            parent_stop.store(true, Ordering::Relaxed);
+        });
+    }
+    // Offload stderr telemetry/status writes from the USER_INTERACTIVE DSP loop.
+    let (log_tx, log_rx) = mpsc::sync_channel::<String>(16);
+    let log_thread = thread::spawn(move || {
+        let mut err = io::stderr();
+        while let Ok(line) = log_rx.recv() {
+            let _ = writeln!(err, "{line}");
+            let _ = err.flush();
+        }
+    });
     let min_in_pop = ((in_sr as usize) / 200).max(64); // wake every ~5 ms
     // Active clock-drift caps prevent +100-200 ms latency creep across 60-90 min calls
-    let in_trim_high = ((in_sr as usize) * if is_bt { 90 } else { 45 }) / 1000;
     let in_trim_target = ((in_sr as usize) * if is_bt { 35 } else { 15 }) / 1000;
-    let out_trim_high = ((out_sr as usize) * if is_bt { 90 } else { 45 }) / 1000;
 
+    // Poll HAL away from the DSP and callback threads, even when no input arrives.
+    let route_stop = stop.clone();
+    let health = pulse.clone();
+    let watchdog = thread::spawn(move || {
+        while !route_stop.load(Ordering::Relaxed) {
+            thread::park_timeout(Duration::from_secs(2));
+            if route_stop.load(Ordering::Relaxed) { break; }
+            #[cfg(target_os = "macos")]
+            let changed = !in_dev.current(true) || !out_dev.current(false);
+            #[cfg(not(target_os = "macos"))]
+            let changed = false;
+            if changed || !health.take() {
+                route_stop.store(true, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    });
     promote_dsp_thread_qos();
 
     while !stop.load(Ordering::Relaxed) {
         let mut avail = in_cons.occupied_len();
+        let (in_trim_high, out_trim_high) = pulse.trim_limits(in_sr as usize, out_sr as usize, is_bt);
         if avail > in_trim_high {
             let drop_n = avail - in_trim_target;
             let _ = in_cons.skip(drop_n);
@@ -1844,6 +2058,7 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
         }
         let n = avail.min(raw_buf.len());
         let got = in_cons.pop_slice(&mut raw_buf[..n]);
+        for s in &mut raw_buf[..got] { *s = clean_sample(*s); }
         in_resampler.process(&raw_buf[..got], &mut resampled_in);
         pending_48k.extend(resampled_in.iter().copied());
 
@@ -1852,33 +2067,40 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                 *slot = pending_48k.pop_front().unwrap_or(0.0);
             }
             let t0 = Instant::now();
+            if let Some(mix) = control_rx.try_iter().last() {
+                unsafe { (df.lib.df_set_atten_lim)(df.states[0], mix.strength) };
+                df.post[0].focus = !is_speaker_path && mix.focus;
+                if mix.agc != agc.is_some() { agc = mix.agc.then(AdaptiveAgc::new); }
+            }
             let is_bypass = BYPASS_FLAG.load(Ordering::Relaxed);
-            let lsnr = if is_bypass {
-                if !prev_bypass {
-                    // 10 ms linear crossfade from DF3 to raw audio (zero click)
-                    let mut tmp = [0.0f32; FRAME_LEN];
-                    let _ = df.process_mono(&frame_in, &mut tmp, 0);
-                    let denom = (FRAME_LEN - 1) as f32;
-                    for i in 0..FRAME_LEN {
-                        let w = (i as f32) / denom;
-                        frame_out[i] = tmp[i] * (1.0 - w) + frame_in[i] * w;
-                    }
-                } else {
-                    frame_out.copy_from_slice(&frame_in);
+            // Match the dry path to DF3's delay. On re-entry prime the overlap
+            // with actual preceding speech instead of three frames of silence.
+            let slot = frames_done as usize % history.len();
+            let dry = history[slot];
+            if prev_bypass && !is_bypass {
+                let mut hist_rms = [0.0f32; 3];
+                for i in 0..history.len() {
+                    hist_rms[i] = PostProcessor::rms(&history[(slot + i) % history.len()]);
                 }
+                df.post[0].reset(hist_rms);
+                for i in 0..history.len() {
+                    df.process_mono(&history[(slot + i) % history.len()], &mut frame_out, 0);
+                }
+                if let Some(a) = &mut agc { a.reset(); }
+            }
+            history[slot] = frame_in;
+            let lsnr = if is_bypass && prev_bypass {
+                frame_out = dry;
                 0.0
             } else {
                 let l = df.process_mono(&frame_in, &mut frame_out, 0);
-                if let Some(ref mut a) = agc {
-                    a.apply(&mut frame_out, l);
-                }
-                if prev_bypass {
-                    // 10 ms linear crossfade from raw audio into DF3 (zero click)
-                    let denom = (FRAME_LEN - 1) as f32;
-                    for i in 0..FRAME_LEN {
-                        let w = (i as f32) / denom;
-                        frame_out[i] = frame_in[i] * (1.0 - w) + frame_out[i] * w;
-                    }
+                if let Some(a) = &mut agc { a.apply_gated(&mut frame_out, l, df.post[0].gate_open()); }
+                if is_bypass {
+                    let wet = frame_out;
+                    frame_out = dry;
+                    crossfade(&wet, &mut frame_out);
+                } else if prev_bypass {
+                    crossfade(&dry, &mut frame_out);
                 }
                 l
             };
@@ -1886,6 +2108,7 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             out_resampler.process(&frame_out, &mut resampled_out);
+            for s in &mut resampled_out { *s = clean_sample(*s); }
             if out_prod.occupied_len() <= out_trim_high {
                 let _ = out_prod.push_slice(&resampled_out);
             } else {
@@ -1896,36 +2119,41 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
             total_ms += dt;
 
             if last_metric.elapsed() >= Duration::from_millis(50) {
+                // Compare lookahead-aligned dry input against wet output (30 ms DF3 delay).
                 let m = MetricLine {
-                    in_rms: (PostProcessor::rms(&frame_in) * 10000.0).round() / 10000.0,
+                    in_rms: (PostProcessor::rms(&dry) * 10000.0).round() / 10000.0,
                     out_rms: (PostProcessor::rms(&frame_out) * 10000.0).round() / 10000.0,
                     lsnr: (lsnr * 10.0).round() / 10.0,
                     bypass: is_bypass,
-                    in_bands: meter.bands(&frame_in),
+                    in_bands: meter.bands(&dry),
                     out_bands: meter.bands(&frame_out),
                 };
                 if let Ok(line) = serde_json::to_string(&m) {
-                    let _ = writeln!(io::stderr(), "METRIC {line}");
-                    let _ = io::stderr().flush();
+                    let _ = log_tx.try_send(format!("METRIC {line}"));
                 }
                 last_metric = Instant::now();
             }
 
             if last_status.elapsed() >= Duration::from_secs(1) {
                 let avg = total_ms / (frames_done.max(1) as f64);
-                let _ = writeln!(
-                    io::stderr(),
+                let _ = log_tx.try_send(format!(
                     "DF3 live | {avg:5.2} ms/10ms | LSNR {lsnr:+5.1} dB | bypass={} agc={} | in_over={} out_under={}",
                     if is_bypass { 1 } else { 0 },
-                    if use_agc { 1 } else { 0 },
+                    if agc.is_some() { 1 } else { 0 },
                     in_overruns.load(Ordering::Relaxed),
                     out_underruns.load(Ordering::Relaxed)
-                );
-                let _ = io::stderr().flush();
+                ));
                 last_status = Instant::now();
             }
         }
     }
+
+    watchdog.thread().unpark();
+    if !watchdog.join().unwrap_or(false) {
+        return Err("Audio device changed or stopped responding. Reconnecting…".into());
+    }
+    drop(log_tx);
+    let _ = log_thread.join();
 
     let avg = total_ms / (frames_done.max(1) as f64);
     let _ = writeln!(
@@ -1964,6 +2192,148 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_validate_and_callbacks_require_both_directions() {
+        let c = Controls::parse(r#"{"strength":45,"agc":false,"focus":true,"gate":false}"#).unwrap();
+        assert_eq!((c.strength, c.agc, c.focus), (45.0, false, true));
+        assert!(Controls::parse(r#"{"strength":999,"agc":false,"focus":true}"#).is_none());
+        assert!(Controls::parse("incomplete").is_none());
+        let pulse = Heartbeat::default();
+        assert_eq!(pulse.trim_limits(48000, 48000, false), (2160, 2160));
+        pulse.input_frames.store(4096, Ordering::Relaxed);
+        pulse.output_frames.store(256, Ordering::Relaxed);
+        let (input, output) = pulse.trim_limits(16000, 48000, true);
+        assert!(input > 4096 && output > 4096 * 3);
+        pulse.input.store(true, Ordering::Relaxed);
+        assert!(!pulse.take());
+        pulse.output.store(true, Ordering::Relaxed);
+        assert!(!pulse.take());
+        pulse.input.store(true, Ordering::Relaxed);
+        pulse.output.store(true, Ordering::Relaxed);
+        assert!(pulse.take());
+        assert!(!pulse.take());
+    }
+
+    #[test]
+    fn crossfade_and_non_finite_samples() {
+        let mut to = [-0.5; FRAME_LEN];
+        crossfade(&[0.75; FRAME_LEN], &mut to);
+        assert_eq!((to[0], to[FRAME_LEN - 1]), (0.75, -0.5));
+        assert!(to.windows(2).all(|p| (p[0] - p[1]).abs() < 0.003));
+        assert_eq!([f32::NAN, f32::INFINITY, 2.0, -2.0].map(clean_sample), [0., 0., 1., -1.]);
+    }
+
+    #[test]
+    fn streaming_rates_preserve_length_across_small_chunks() {
+        for rate in [8000, 16000, 24000, 32000, 44100, 48000, 88200, 96000, 192000] {
+            for (input, output) in [(rate, SAMPLE_RATE), (SAMPLE_RATE, rate)] {
+                let mut r = StreamingResampler::new(input, output);
+                let mut samples = Vec::new();
+                let mut count = 0;
+                for chunk in vec![0.05; input as usize].chunks(127) {
+                    r.process(chunk, &mut samples);
+                    assert!(samples.iter().all(|v| v.is_finite()));
+                    count += samples.len();
+                }
+                assert!(count.abs_diff(output as usize) <= 1, "{input} -> {output}: {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_ratios_preserve_phase_across_awkward_chunks() {
+        for (src_rate, dst_rate) in [
+            (48_000, 8_000),
+            (8_000, 48_000),
+            (192_000, 48_000),
+            (48_000, 192_000),
+        ] {
+            let input: Vec<f32> = (0..16_387)
+                .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 711.0 * (i as f32) / (src_rate as f32)).sin())
+                .collect();
+            let mut reference = Vec::new();
+            StreamingResampler::new(src_rate, dst_rate).process(&input, &mut reference);
+            for size in [1, 65, 317, 4096] {
+                let mut stream = StreamingResampler::new(src_rate, dst_rate);
+                let mut actual = Vec::new();
+                let mut tmp = Vec::new();
+                for chunk in input.chunks(size) {
+                    stream.process(chunk, &mut tmp);
+                    actual.extend_from_slice(&tmp);
+                }
+                assert_eq!(actual.len(), reference.len(), "{src_rate}->{dst_rate}, chunk {size}");
+                assert!(
+                    actual.iter().zip(&reference).all(|(a, b)| (a - b).abs() < 1e-6),
+                    "{src_rate}->{dst_rate}, chunk {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_tail_cannot_raise_agc_gain_after_a_peak() {
+        let mut agc = AdaptiveAgc::new();
+        let mut pp = PostProcessor::new(true);
+        let loud = [0.6f32; FRAME_LEN];
+        for _ in 0..50 {
+            let mut o = loud;
+            pp.apply(&loud, &mut o, 10.0);
+            agc.apply_gated(&mut o, 10.0, pp.gate_open());
+        }
+        let gain_after_peak = agc.gain;
+        let peak_ref = pp.nf_voice_ref;
+        assert!(gain_after_peak < 1.0 && peak_ref > 0.1);
+        for _ in 0..250 {
+            let mut o = [0.001f32; FRAME_LEN];
+            pp.apply(&[0.0; FRAME_LEN], &mut o, -10.0);
+            agc.apply_gated(&mut o, -10.0, pp.gate_open());
+            if pp.res_hold > 0 {
+                assert!(agc.gain <= gain_after_peak);
+            }
+        }
+        assert!((pp.nf_voice_ref / peak_ref - (-1.0f32).exp()).abs() < 0.003);
+    }
+
+    #[test]
+    fn benchmark_checks_wav_and_does_not_destroy_input() {
+        let root = env::temp_dir().join(format!("crisp-wav-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let input = root.join("original.wav");
+        let output = root.join("processed.wav");
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.cache/native");
+        let mut args = Args { input: Some(input.clone()), output: Some(output.clone()),
+                              lib_path: Some(assets.join("libdeepfilter.dylib")),
+                              model_path: Some(assets.join("DeepFilterNet3_onnx.tar.gz")),
+                              atten_lim: 100., agc: Some(true), ..Default::default() };
+        for (rate, frames) in [(48000, 0), (16000, 1), (24000, 2400), (44100, 4410), (96000, 9600)] {
+            let spec = hound::WavSpec { channels: 2, sample_rate: rate, bits_per_sample: 32,
+                                       sample_format: hound::SampleFormat::Float };
+            let mut wav = hound::WavWriter::create(&input, spec).unwrap();
+            for i in 0..frames {
+                wav.write_sample(if i == 0 { f32::NAN } else { 1.5 }).unwrap();
+                wav.write_sample(0.0001f32).unwrap();
+            }
+            wav.finalize().unwrap();
+            if frames == 0 {
+                assert!(cmd_benchmark(&args).unwrap_err().contains("Empty recording"));
+                assert!(!output.exists());
+                continue;
+            }
+            let _ = cmd_benchmark(&args).unwrap();
+            let wav = hound::WavReader::open(&output).unwrap();
+            assert_eq!(wav.spec().channels, 1);
+            assert_eq!(wav.spec().sample_rate, SAMPLE_RATE);
+            assert_eq!(wav.duration(), (frames * SAMPLE_RATE).div_ceil(rate));
+        }
+        let bytes = std::fs::read(&input).unwrap();
+        args.output = Some(input.clone());
+        assert!(cmd_benchmark(&args).is_err());
+        assert_eq!(bytes, std::fs::read(&input).unwrap());
+        std::fs::write(&input, &bytes[..bytes.len()-8]).unwrap();
+        assert!(cmd_benchmark(&args).unwrap_err().contains("Read WAV"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn bundled_helper_prefers_frameworks_and_finds_resource_model() {
@@ -2101,7 +2471,28 @@ mod tests {
         let out_rms = PostProcessor::rms(&last);
         let max_abs = last.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
         assert!(out_rms > 0.04, "AGC failed to lift quiet speech: out_rms={out_rms}");
-        assert!(max_abs <= 0.96, "AGC clipped: max_abs={max_abs}");
+        assert!(max_abs <= 0.951, "AGC clipped: max_abs={max_abs}");
+    }
+
+    #[test]
+    fn agc_soft_limiter_is_c1_continuous_across_frame_boundaries() {
+        let mut agc = AdaptiveAgc::new();
+        let mut f1 = [0.0f32; FRAME_LEN];
+        let mut f2 = [0.0f32; FRAME_LEN];
+        for i in 0..FRAME_LEN {
+            f1[i] = 0.70 + 0.149 * (i as f32 / (FRAME_LEN - 1) as f32);
+            f2[i] = 0.8495 + 0.15 * (i as f32 / (FRAME_LEN - 1) as f32);
+        }
+        agc.apply(&mut f1, -5.0);
+        agc.apply(&mut f2, -5.0);
+        let boundary_jump = (f2[0] - f1[FRAME_LEN - 1]).abs();
+        assert!(
+            boundary_jump < 0.002,
+            "Discontinuous limiter step at frame boundary: jump={boundary_jump} (f1_end={}, f2_start={})",
+            f1[FRAME_LEN - 1],
+            f2[0]
+        );
+        assert!(f2[FRAME_LEN - 1] <= 0.951);
     }
 
     #[test]

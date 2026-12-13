@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+#if !CRISP_TESTS
 @main
 struct CrispMenuBarApp: App {
     @StateObject private var controller = CrispController()
@@ -17,13 +18,15 @@ struct CrispMenuBarApp: App {
     }
 }
 
+#endif
+
 private struct MenuIcon: View {
     @ObservedObject var mic: AudioBridge
     @ObservedObject var speaker: AudioBridge
 
     var body: some View {
         Image(systemName: mic.running || speaker.running ? "waveform.badge.mic" : "waveform")
-            .accessibilityLabel("Crisp")
+            .accessibilityLabel("Crisp Local")
     }
 }
 
@@ -37,9 +40,16 @@ extension View {
 
 struct CrispPopoverView: View {
     @ObservedObject var controller: CrispController
+    @ObservedObject var studio: Studio
+
+    init(controller: CrispController) {
+        self.controller = controller
+        studio = controller.studio
+    }
 
     var body: some View {
-        let height = max(360, (NSScreen.main?.visibleFrame.height ?? 800) - 48)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let height = max(360, (screen?.visibleFrame.height ?? 800) - 48)
         ViewThatFits(in: .vertical) {
             content.fixedSize(horizontal: false, vertical: true)
             ScrollView { content }.frame(height: height)
@@ -54,10 +64,10 @@ struct CrispPopoverView: View {
     private var content: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                if let icon = CrispStyle.icon {
-                    Image(nsImage: icon).resizable().frame(width: 24, height: 24)
-                }
-                Text("Crisp").font(.system(size: 16, weight: .semibold, design: .rounded))
+                Image(systemName: "waveform")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(CrispStyle.green)
+                Text("Crisp Local").font(.system(size: 16, weight: .semibold, design: .rounded))
                 Spacer()
                 Button {
                     controller.previewMic.toggle()
@@ -68,6 +78,7 @@ struct CrispPopoverView: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
+                .disabled(studio.busy || controller.snapshot.crispMicInUse || !controller.installed(.mic) || controller.resolved(.mic) == nil)
                 .accessibilityLabel(controller.previewMic ? "Stop mic preview" : "Start mic preview")
                 .help(controller.previewMic ? "Stop live mic monitor" : "Monitor live mic spectrum without a call")
                 Button(action: controller.showSettings) {
@@ -85,7 +96,8 @@ struct CrispPopoverView: View {
 
             RouteCard(controller: controller, bridge: controller.mic)
             RouteCard(controller: controller, bridge: controller.speaker)
-            StudioCard(studio: controller.studio, record: controller.record,
+            StudioCard(studio: studio, record: controller.record, speaker: controller.resolved(.speaker),
+                       inCall: controller.snapshot.crispMicInUse || controller.snapshot.crispSpeakerInUse,
                        preview: controller.settings.micAccent ? "Accent" : "Noise Cancellation")
             if let message = controller.lastBanner {
                 Notice(text: message) { controller.lastBanner = nil }
@@ -110,7 +122,9 @@ struct Notice: View {
     var body: some View {
         HStack(alignment: .top) {
             Image(systemName: "info.circle")
-            Text(text).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Text(text).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 72).scrollBounceBehavior(.basedOnSize)
             Spacer()
             Button(action: dismiss) { Image(systemName: "xmark") }
                 .buttonStyle(.plain).accessibilityLabel("Dismiss")
@@ -127,13 +141,15 @@ struct ErrorDetail: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(height: 48)
-        .foregroundStyle(.red)
+        .foregroundStyle(CrispStyle.error)
     }
 }
 
 private struct StudioCard: View {
     @ObservedObject var studio: Studio
     let record: () -> Void
+    let speaker: AudioDeviceInfo?
+    let inCall: Bool
     let preview: String
 
     var body: some View {
@@ -142,7 +158,7 @@ private struct StudioCard: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Test Mic")
                         .font(.system(size: 13, weight: .semibold))
-                    Text(studio.phase == .idle && studio.error == nil && studio.status != "Cancelled"
+                    Text(inCall ? "Available after your call" : studio.phase == .idle && studio.error == nil && studio.status != "Cancelled"
                          ? "Record & compare (\(preview))"
                          : studio.status)
                         .monospacedDigit()
@@ -160,7 +176,9 @@ private struct StudioCard: View {
                     Button("Cancel") { studio.cancel() }
                 } else {
                     Button(studio.phase == .ready ? "Again" : "Record", action: record)
+                        .disabled(inCall)
                         .buttonStyle(.bordered)
+                        .foregroundStyle(.primary)
                 }
             }
             if studio.phase == .recording {
@@ -169,10 +187,11 @@ private struct StudioCard: View {
             if let error = studio.error { ErrorDetail(message: error) }
             if studio.phase == .ready {
                 HStack(spacing: 6) {
-                    playback(.original)
-                    playback(.processed)
+                    playback(.original).disabled(inCall)
+                    playback(.processed).disabled(inCall)
                     Spacer(minLength: 0)
                     Button(action: studio.reveal) { Image(systemName: "folder") }
+                        .accessibilityLabel("Reveal in Finder")
                         .help("Reveal in Finder")
                 }
             }
@@ -183,7 +202,7 @@ private struct StudioCard: View {
 
     private func playback(_ track: Studio.Track) -> some View {
         let playing = studio.playing == track
-        return Button { studio.play(track) } label: {
+        return Button { studio.play(track, device: speaker) } label: {
             Label((playing ? "Stop " : "Play ") + track.rawValue, systemImage: playing ? "stop.fill" : "play.fill")
                 .foregroundStyle(playing ? CrispStyle.green : .primary)
         }

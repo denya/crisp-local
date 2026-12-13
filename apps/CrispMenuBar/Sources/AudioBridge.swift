@@ -21,6 +21,7 @@ final class AudioBridge: ObservableObject {
     private var lastLine = ""
     private var desiredBypass = false
     private var sentBypass = false
+    private var lastSignal = Date.distantPast
     private var receivedMetric = false
     private var generation = UUID()
     private var launched = Date.distantPast
@@ -48,6 +49,7 @@ final class AudioBridge: ObservableObject {
         }
         if pipeline != next {
             stop("Connecting…")
+            if needed { lastUse = Date() }
             pipeline = next
             retry = .distantPast
         }
@@ -79,7 +81,7 @@ final class AudioBridge: ObservableObject {
     }
 
     private func start(_ next: Pipeline) {
-        var command = mix?.command(root: root, args: next.command.args) ?? next.command
+        var command = next.launch(mix: mix, root: root)
         let input = mix == nil ? nil : Pipe()
         controls = input?.fileHandleForWriting
         sentMix = mix
@@ -131,10 +133,12 @@ final class AudioBridge: ObservableObject {
     private func applySwitch() {
         // SIGUSR1/2 have a fatal default action. The first METRIC proves the
         // live loop installed its handlers. Coalesce any earlier clicks.
-        guard receivedMetric, pipeline?.signalBypass == true, desiredBypass != sentBypass,
+        guard receivedMetric, pipeline?.signalBypass == true,
+              desiredBypass != sentBypass || (bypass != desiredBypass && -lastSignal.timeIntervalSinceNow > 0.5),
               let helper, helper.isRunning else { return }
         if kill(helper.processIdentifier, desiredBypass ? SIGUSR1 : SIGUSR2) == 0 {
             sentBypass = desiredBypass
+            lastSignal = Date()
         } else {
             error = String(cString: strerror(errno))
         }
@@ -191,7 +195,7 @@ final class AudioBridge: ObservableObject {
         if !running { spectrum.expire() }
         error = message
         status = running ? "Bypass (Pass-through)" : "Couldn’t start audio"
-        retry = Date().addingTimeInterval(5)
+        retry = Date().addingTimeInterval(pipeline?.nativeControls == true ? 1 : 5)
     }
 
     func stop(_ message: String, sync: Bool = false) {
@@ -205,6 +209,7 @@ final class AudioBridge: ObservableObject {
         }
         controls = nil
         pipeline = nil
+        lastUse = .distantPast
         receivedMetric = false
         if status != message { status = message }
         if running { running = false }

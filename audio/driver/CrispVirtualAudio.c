@@ -45,7 +45,7 @@ typedef struct {
     Frame ring[RingFrames];
     _Atomic UInt64 anchor;
     _Atomic UInt64 lastWriteTicks;
-    _Atomic SInt64 lastWriteSampleTime;
+    _Atomic SInt64 lastWriteSampleTime, validFrom;
 } Bus;
 typedef struct {
     _Atomic UInt32 users, rate, active, frames;
@@ -55,7 +55,10 @@ static Bus micBus, speakerBus;
 static Endpoint endpoints[Tap + 1];
 static os_unfair_lock config = OS_UNFAIR_LOCK_INIT;
 static Float64 ticksPerSecond;
-static _Atomic Float32 gain = 1;
+// Publish both values together. The IO thread only loads the precomputed gain.
+typedef struct { Float32 scalar, gain; } VolumeState;
+_Static_assert(__atomic_always_lock_free(sizeof(VolumeState), 0), "Volume must be lock-free");
+static _Atomic(VolumeState) volumeState = (VolumeState){1, 1};
 static _Atomic UInt32 muted;
 static AudioServerPlugInHostRef host;
 static AudioServerPlugInDriverInterface interface;
@@ -146,8 +149,9 @@ static OSStatus emit(UInt32 capacity, UInt32 *size, void *out, const void *value
 #define UINT(expr) VALUE(UInt32, expr)
 #define LIST(array, n) return emit(cap, size, out, array, (n) * sizeof(*(array)), sizeof(*(array)))
 
-static Float32 toDB(Float32 v) { return v <= 0.0001f ? -80 : 20 * log10f(fminf(1, v)); }
-static Float32 toGain(Float32 db) { return db <= -80 ? 0 : powf(10, fminf(0, db) / 20); }
+static Float32 clampScalar(Float32 v) { return fminf(1, fmaxf(0, v)); }
+static Float32 toDB(Float32 scalar) { return -80 + 80 * clampScalar(scalar); }
+static Float32 toScalar(Float32 db) { return clampScalar((db + 80) / 80); }
 
 static AudioClassID objectClass(ID id) {
     if (id == Plugin) return kAudioPlugInClassID;
@@ -222,7 +226,7 @@ static OSStatus property(Driver self, ID id, const Address *a, UInt32 qsize, con
             case kAudioDevicePropertyTransportType: UINT(kAudioDeviceTransportTypeVirtual);
             case kAudioDevicePropertyDeviceIsAlive: UINT(1);
             case kAudioDevicePropertyDeviceIsRunning: UINT(endpoints[d].users != 0);
-            case kAudioDevicePropertyClockDomain: UINT(d <= Sink ? 0x43727031 : 0x43727032);
+            case kAudioDevicePropertyClockDomain: UINT(d <= Sink ? 0x436C6D31 : 0x436C6D32);
             case kAudioDevicePropertyClockAlgorithm: UINT(kAudioDeviceClockAlgorithmRaw);
             case kAudioDevicePropertyClockIsStable: UINT(1);
             // Hidden devices are omitted from kAudioHardwarePropertyDevices.
@@ -278,14 +282,14 @@ static OSStatus property(Driver self, ID id, const Address *a, UInt32 qsize, con
             return UNKNOWN;
         }
         switch (sel) {
-            case kAudioLevelControlPropertyScalarValue: VALUE(Float32, gain);
-            case kAudioLevelControlPropertyDecibelValue: VALUE(Float32, toDB(gain));
+            case kAudioLevelControlPropertyScalarValue: VALUE(Float32, atomic_load(&volumeState).scalar);
+            case kAudioLevelControlPropertyDecibelValue: VALUE(Float32, toDB(atomic_load(&volumeState).scalar));
             case kAudioLevelControlPropertyDecibelRange: VALUE(AudioValueRange, ((AudioValueRange){-80, 0}));
             case kAudioLevelControlPropertyConvertScalarToDecibels:
             case kAudioLevelControlPropertyConvertDecibelsToScalar: {
                 if (out && cap < sizeof(Float32)) return SIZE_ERROR;
                 Float32 x = out ? *(Float32 *)out : 0;
-                VALUE(Float32, sel == kAudioLevelControlPropertyConvertScalarToDecibels ? toDB(x) : toGain(x));
+                VALUE(Float32, sel == kAudioLevelControlPropertyConvertScalarToDecibels ? toDB(x) : toScalar(x));
             }
         }
     }
@@ -331,6 +335,8 @@ static OSStatus perform(Driver s, ID d, UInt64 action, void *info UNUSED) {
         os_unfair_lock_unlock(&config);
         return BAD;
     }
+    // The host discovers IO-affecting changes after Perform returns. Calling
+    // PropertiesChanged for these would violate the AudioServerPlugIn contract.
     if (frames) endpoints[d].frames = (UInt32)value;
     else {
         endpoints[d].rate = (UInt32)value;
@@ -382,7 +388,11 @@ static OSStatus set(Driver s, ID id, pid_t pid, const Address *a, UInt32 n UNUSE
     if (id == Volume) {
         Float32 v = *(const Float32 *)data;
         if (!isfinite(v)) return BAD;
-        gain = sel == kAudioLevelControlPropertyScalarValue ? fminf(1, fmaxf(0, v)) : toGain(v);
+        Float32 scalar = sel == kAudioLevelControlPropertyScalarValue ? clampScalar(v) : toScalar(v);
+        // Compare in dB so the Float32 round trip preserves the mute boundary.
+        Float32 db = toDB(scalar);
+        Float32 gain = db <= toDB(0.0001f) ? 0 : powf(10.0f, db / 20.0f);
+        atomic_store(&volumeState, ((VolumeState){scalar, gain}));
         Address changed[] = {
             {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0},
             {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0}
@@ -424,7 +434,9 @@ static OSStatus timestamp(Driver s, ID d, UInt32 clientID UNUSED, Float64 *sampl
     if (s != driver || !isDevice(d) || !sample || !time || !seed) return BAD;
     UInt64 anchor = bus(d)->anchor;
     Float64 ticksPerFrame = ticksPerSecond / endpoints[d].rate;
-    *sample = floor((mach_absolute_time() - anchor) / (Period * ticksPerFrame)) * Period;
+    UInt64 now = mach_absolute_time();
+    if (!anchor || now < anchor) anchor = now;
+    *sample = floor((now - anchor) / (Period * ticksPerFrame)) * Period;
     *time = anchor + (UInt64)(*sample * ticksPerFrame + 0.5);
     *seed = endpoints[d].seed;
     return noErr;
@@ -458,15 +470,22 @@ static OSStatus process(Driver s, ID d, ID stream, UInt32 clientID UNUSED, UInt3
     if (!isfinite(t) || t < -0x1p52 || t > 0x1p52) return BAD;
     SInt64 first = (SInt64)t;
     if (!endpoints[d].users || !endpoints[d].active) return noErr;
+    if (!count) return noErr;
     if (!read) {
-        Float32 scale = d == Speaker ? (muted ? 0 : gain) : 1;
+        // After a discontinuity (including a backwards jump), tags from the
+        // previous timeline must never be readable, even after fresh writes.
+        if (!b->lastWriteTicks || first != b->lastWriteSampleTime) {
+            b->lastWriteTicks = 0;
+            b->validFrom = first;
+        }
+        Float32 scale = d == Speaker ? (muted ? 0 : atomic_load(&volumeState).gain) : 1;
         for (UInt32 i = 0; i < count; ++i) {
             UInt64 index = (UInt64)(first + i);
             Frame *slot = &b->ring[index % RingFrames];
             Float32 pair[2] = {0, 0};
             if (scale) {
-                pair[0] = samples[2*i] * scale;
-                pair[1] = samples[2*i+1] * scale;
+                pair[0] = isfinite(samples[2*i]) ? samples[2*i] * scale : 0;
+                pair[1] = isfinite(samples[2*i+1]) ? samples[2*i+1] * scale : 0;
             }
             UInt64 bits;
             memcpy(&bits, pair, sizeof(bits));
@@ -480,6 +499,7 @@ static OSStatus process(Driver s, ID d, ID stream, UInt32 clientID UNUSED, UInt3
         Endpoint *writer = &endpoints[peer(d)];
         UInt64 last = b->lastWriteTicks;
         SInt64 end = b->lastWriteSampleTime;
+        SInt64 begin = b->validFrom;
         UInt32 wrRate = writer->rate;
         UInt32 wrFrames = writer->frames;
         Float64 minStale = ticksPerSecond / 10.0;
@@ -491,6 +511,7 @@ static OSStatus process(Driver s, ID d, ID stream, UInt32 clientID UNUSED, UInt3
         for (UInt32 i = 0; i < count; ++i) {
             UInt64 index = (UInt64)(first + i);
             Frame *slot = &b->ring[index % RingFrames];
+            if (first + i < begin || first + i >= end) continue;
             UInt64 tag = index ^ (1ULL << 63);
             if (slot->tag != tag) continue;
             UInt64 bits = slot->stereo;

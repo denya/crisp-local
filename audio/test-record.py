@@ -122,8 +122,7 @@ def main():
         emit("STATE:LOADING_MODEL")
         vref = args.voice_ref if (args.voice_ref and Path(args.voice_ref).is_file()) else str(orig_path)
         cmd = [
-            str(ROOT / "audio" / "live-accent" / ".venv" / "bin" / "python"),
-            str(ROOT / "audio" / "live-accent" / "clone_accent.py"),
+            str(ROOT / "audio" / "live-accent" / "crisp-clone-accent"),
             "--benchmark",
             "--input", str(orig_path),
             "--output", str(proc_path),
@@ -165,8 +164,7 @@ def main():
         ]
         if args.no_focus:
             cmd.append("--no-focus")
-        if args.no_agc:
-            cmd.append("--no-agc")
+        cmd.append("--no-agc" if args.no_agc else "--agc")
         if args.speaker_gate:
             cmd.append("--speaker-gate")
             if args.voice_profile and Path(args.voice_profile).is_file():

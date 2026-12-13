@@ -1,7 +1,10 @@
 #!/bin/sh
 # The distribution restricts installation to the current startup volume.
+set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 driver=/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver
+[ -d "$driver" ] && [ ! -L "$driver" ] || exit 1
+codesign --verify --strict --deep "$driver"
 chown -R root:wheel "$driver"
 chmod -R a+rX,go-w "$driver"
 
@@ -11,9 +14,10 @@ if [ "${uid:-0}" -ge 501 ]; then
   for helper in /Applications/Crisp.app/Contents/Helpers/crisp-mic-alias \
                 /Applications/Crisp.app/Contents/Helpers/crisp-speaker-alias; do
     if [ -x "$helper" ]; then
-      launchctl asuser "$uid" sudo -u "#$uid" "$helper" remove || true
+      launchctl asuser "$uid" sudo -u "#$uid" "$helper" remove ||
+        echo "Warning: $helper remove could not remove an audio alias." >&2
     fi
   done
 fi
-killall -9 coreaudiod || true
+killall -9 coreaudiod || echo "CoreAudio was not reloaded. Restart the Mac to finish setup." >&2
 exit 0

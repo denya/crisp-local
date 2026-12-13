@@ -8,6 +8,7 @@
 .swiftpm/
 target/
 Crisp.app/
+Crisp.app/
 __pycache__/
 *.pyc
 *.pyo
@@ -29,6 +30,7 @@ weights/
 
 # Node & secrets
 node_modules/
+.wrangler/
 .env
 .env.*
 *.token

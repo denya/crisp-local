@@ -4,6 +4,29 @@ Technical improvements and architecture upgrades on top of upstream [`sliday/cri
 
 ---
 
+## v1.2.0 (2026-12-13) — DSP, CoreAudio HAL, Test Mic & Stability Hardening
+
+- **Zero-restart live controls & latency-aligned bypass (`crisp-df-native`):**
+  - Noise Reduction (`--atten-lim`), Voice Focus, and Auto Volume (AGC) update live over stdin JSON (`--controls`) without restarting the CoreAudio bridge or dropping calls.
+  - Bypass crossfade and `METRIC` telemetry (`inRms`, `inBands`) are aligned to DeepFilterNet3's 30 ms (3-frame) lookahead; re-entering active denoising replays the 3 preceding dry frames and resets `PostProcessor` + AGC cleanly.
+  - Automatic CoreAudio watchdog detects disconnected devices, sample-rate/channel changes, or stalled callbacks and reconnects smoothly.
+- **DSP & resampling hardening:**
+  - Exact integer-tick phase progression in `StreamingResampler` eliminates drift across arbitrary chunk boundaries and extreme ratios (`8 kHz ↔ 48 kHz` Bluetooth HFP and `192 kHz ↔ 48 kHz` Hi-Res DACs).
+  - Faster near-field `Voice Focus` adaptation (`~2.5 s` decay constant) and gated AGC tail protection so quiet speech endings after a loud peak never pump upward.
+  - Release builds prioritize rustup (`$HOME/.cargo/bin`), set `MACOSX_DEPLOYMENT_TARGET=14.2`, and remap local paths so distributed binaries contain zero `minos 26.0` objects or local `/Users/` path leaks.
+- **CoreAudio HAL driver (`CrispVirtualAudio.driver`):**
+  - Perceptual `-80..0 dB` volume curve on `Crisp Speaker` published via lock-free atomic `VolumeState { scalar, gain }`, verified with full scalar/dB round-trip tests and ASan + UBSan (`make -C audio/driver test`).
+- **Menu bar app (`Crisp.app`) reliability & UX:**
+  - **Test Mic playback fix:** replaced `AVAudioPlayer` with `AVAudioEngine` + explicit `AudioDeviceID` binding (rejecting virtual speaker UIDs) so auditioning Original vs Processed never loops through `Crisp Speaker` when it is set as macOS System Output; fixed PCM16 RIFF/WAVE export (`0600` permissions, symlink refusal).
+  - **In-app driver installation:** added `kAudioHardwarePropertyServiceRestarted` listener and 5 s HAL reload polling so `Install Crisp Audio Driver…` transitions directly to Connected without getting stuck on "Restart Mac".
+  - **Bluetooth HFP & Hi-Res DACs:** enabled `8 kHz` and `192 kHz` device eligibility on both input and output; added `com.apple.avconferenced` (FaceTime), `us.zoom.caphost` (Zoom), Teams, Slack, Safari, Firefox, and Arc call detection.
+  - **Off-main-thread HAL polling & sleep/wake recovery:** moved CoreAudio snapshot polling off `@MainActor`, added synchronous stop on `willSleepNotification` and delayed 1.5 s re-enumeration refresh after `didWakeNotification`, and sized the popover to the active cursor screen.
+  - **WCAG Light/Dark contrast:** adaptive status green and error red meeting `>= 4.5:1` contrast in both Aqua and Dark Aqua.
+  - **Installer & uninstaller hygiene:** added `preinstall` running-app guard, `--pkg-only` packaging option, and `pkgutil --forget` cleanup in `uninstall-crisp.sh`; strictly scoped to `Crisp.app` and `CrispVirtualAudio.driver` so other HAL drivers remain untouched.
+  - **Cloned-Voice Accent updates:** switched ASR stage to Crisp's native Swift Core ML Parakeet worker (`asr/worker`) with unit tests (`audio/live-accent/test_clone_accent.py`).
+
+---
+
 ## 1. Native Virtual Audio HAL Driver (`CrispVirtualAudio.driver`)
 
 Replaced the dependency on two third-party BlackHole casks (`blackhole-2ch` + `blackhole-16ch`) and both Aggregate Device alias workarounds (`crisp-mic-alias` / `speaker-alias`) with our own zero-dependency, MIT-licensed macOS userspace CoreAudio HAL plug-in ([`audio/driver/`](audio/driver/README.md)):

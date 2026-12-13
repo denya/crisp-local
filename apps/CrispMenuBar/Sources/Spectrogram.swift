@@ -1,15 +1,21 @@
 import SwiftUI
 
 enum CrispStyle {
-    static let green = Color(nsColor: NSColor(name: nil) { appearance in
+    static let greenColor = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 0.46, green: 0.94, blue: 0.70, alpha: 1)
-            : NSColor(srgbRed: 0.02, green: 0.44, blue: 0.26, alpha: 1)
-    })
-    static let button = Color(red: 0.03, green: 0.49, blue: 0.29)
+            : NSColor(srgbRed: 0.02, green: 0.39, blue: 0.23, alpha: 1)
+    }
+    static let green = Color(nsColor: greenColor)
+    static let errorColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 1, green: 0.58, blue: 0.55, alpha: 1)
+            : NSColor(srgbRed: 0.68, green: 0.09, blue: 0.10, alpha: 1)
+    }
+    static let error = Color(nsColor: errorColor)
+    static let button = green
     static let mint = Color(red: 0.61, green: 0.97, blue: 0.80)
     static let forest = Color(red: 0.046, green: 0.129, blue: 0.104)
-    static let icon = Bundle.main.url(forResource: "Crisp", withExtension: "png").flatMap(NSImage.init(contentsOf:))
 }
 
 struct Spectrogram: View {
@@ -26,7 +32,6 @@ struct Spectrogram: View {
         }
         .background(CrispStyle.forest, in: RoundedRectangle(cornerRadius: 8))
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .opacity(active ? (bypass ? 0.65 : 1.0) : 0.45)
         .help("Live input vs output audio spectrum (last 4 seconds)")
     }
 
@@ -56,6 +61,7 @@ struct Spectrogram: View {
                     Rectangle().fill(CrispStyle.mint.opacity(0.12)).frame(height: 1)
                 }
             }
+            .opacity(active ? (bypass ? 0.65 : 1.0) : 0.45)
             .frame(maxWidth: .infinity)
         }
         .frame(height: 22)

@@ -3,7 +3,8 @@ import Combine
 import AVFoundation
 
 @MainActor
-final class Studio: ObservableObject {
+final class Studio: NSObject, ObservableObject {
+    static let permissionMessage = "Allow Crisp in System Settings → Privacy & Security → Microphone."
     enum Phase { case idle, opening, recording, loading, processing, ready }
     enum Track: String { case original = "Original", processed = "Processed" }
     struct Clip: Decodable {
@@ -19,11 +20,29 @@ final class Studio: ObservableObject {
     @Published private(set) var elapsed = 0.0
     @Published private(set) var playing: Track?
     var recordingsChanged: (() -> Void)?
+    private let requestAccess: () async -> Bool
+
+    init(requestAccess: @escaping () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }) {
+        self.requestAccess = requestAccess
+    }
+
+    private final class PlaybackBox: @unchecked Sendable {
+        var engine: AVAudioEngine?
+        func stop() {
+            engine?.stop()
+            engine = nil
+        }
+    }
+
     private var clip: Clip?
+    private var staging: URL?
+    private var target: URL?
     private var task: Process?
     private var capture: AudioCapture?
     private var take: (folder: URL, root: String, settings: AudioSettings)?
-    private var playback: Process?
+    private let playbackQueue = DispatchQueue(label: "app.crisp-local.studio-playback", qos: .userInitiated)
+    private let playback = PlaybackBox()
+    private var playbackToken = UUID()
     private var timer: Timer?
     private var token = UUID()
     private var began = Date()
@@ -46,7 +65,7 @@ final class Studio: ObservableObject {
         let audio = root + "/audio"
         let interpreters = ["df", "accent"].map { audio + "/live-" + $0 + "/.venv/bin/python" }
         guard let python = interpreters.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            error = "Install the local audio environment with audio/live-df/setup.sh."
+            error = "The audio engine is missing. Reinstall Crisp."
             return
         }
         var args = ["-u", audio + "/test-record.py", "--in-device", device.name, "--seconds", "8",
@@ -64,15 +83,15 @@ final class Studio: ObservableObject {
     private func recordNative(root: String, settings: AudioSettings, device: AudioDeviceInfo, folder: URL) {
         begin()
         let id = token
-        take = (folder, root, settings)
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+            let temp = try stage(in: folder)
+            take = (temp, root, settings)
         } catch { cancel(error.localizedDescription); return }
         Task { [weak self] in
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            guard self?.token == id else { return }
+            let granted = await self?.requestAccess() ?? false
             guard let self, self.token == id else { return }
-            guard granted else { self.cancel("Allow Crisp in System Settings → Privacy & Security → Microphone."); return }
+            guard granted else { self.cancel(Self.permissionMessage); return }
             let recorder = AudioCapture()
             self.capture = recorder
             recorder.start(source: device.uid) { [weak self] elapsed, rms in
@@ -85,6 +104,40 @@ final class Studio: ObservableObject {
                 self.cancel(message)
             }
         }
+    }
+
+    // Publish a matched pair only after both files are closed. Cancellation
+    // must not replace the previous take or leave an enrollable partial clip.
+    func stage(in folder: URL) throws -> URL {
+        let fm = FileManager.default
+        let parent = folder.deletingLastPathComponent()
+        for url in [parent, folder] where (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let temp = parent.appendingPathComponent(".take-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        staging = temp
+        target = folder
+        return temp
+    }
+
+    private func publish(_ clip: Clip) throws -> Clip {
+        let fm = FileManager.default
+        for url in clip.urls {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, (values.fileSize ?? 0) > 44 else { throw CocoaError(.fileReadCorruptFile) }
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        guard let staging, let target else { return clip }
+        if fm.fileExists(atPath: target.path) {
+            _ = try fm.replaceItemAt(target, withItemAt: staging, options: .usingNewMetadataOnly)
+        } else {
+            try fm.moveItem(at: staging, to: target)
+        }
+        self.staging = nil
+        self.target = nil
+        return Clip(original: target.appendingPathComponent("original.wav").path,
+                    processed: target.appendingPathComponent("processed.wav").path, durationSec: clip.durationSec)
     }
 
     func processTake(root: String, settings: AudioSettings, folder: URL, duration: Double) {
@@ -100,7 +153,7 @@ final class Studio: ObservableObject {
                             "--atten-lim", String(Int(settings.micMix.strength)),
                             "--input", original, "--output", processed]
                 if !settings.micMix.focus { args.append("--no-focus") }
-                if !settings.micMix.agc { args.append("--no-agc") }
+                args.append(settings.micMix.agc ? "--agc" : "--no-agc")
                 launch(Command(path: root + "/audio/live-df/crisp-df", args: args), root: root)
             } else if engines.supportsMix(settings, .mic) {
                 let args = ["--benchmark", "--input", original, "--output", processed]
@@ -112,17 +165,19 @@ final class Studio: ObservableObject {
                 var args = ["--benchmark", "--atten-lim", String(Int(settings.micMix.strength)),
                             "--input", original, "--output", processed]
                 if !settings.micMix.focus { args.append("--no-focus") }
-                if !settings.micMix.agc { args.append("--no-agc") }
+                args.append(settings.micMix.agc ? "--agc" : "--no-agc")
                 launch(Command(path: engines.df.path, args: args), root: root)
             }
             return
         }
         receive("STATE:LOADING_MODEL")
         if settings.mode == .cloneAccent {
-            var args = [root + "/audio/live-accent/clone_accent.py", "--benchmark", "--input", original, "--output", processed]
-            args += settings.accentArguments
-            if settings.voice.isEmpty { args += ["--voice-ref", original] }
-            launch(Command(path: root + "/audio/live-accent/.venv/bin/python", args: args), root: root)
+            var args = ["--benchmark", "--input", original, "--output", processed]
+            if !settings.target.isEmpty { args += ["--ref", settings.target] }
+            let vref = (!settings.voice.isEmpty && FileManager.default.isReadableFile(atPath: settings.voice))
+                ? settings.voice : original
+            args += ["--voice-ref", vref]
+            launch(Command(path: root + "/audio/live-accent/crisp-clone-accent", args: args), root: root)
             return
         }
         let args = settings.accentArguments + ["--benchmark", "--input", original, "--output", processed]
@@ -227,6 +282,8 @@ final class Studio: ObservableObject {
             cancel((code == 0 ? "Missing test recording." : "Recorder exited (\(code)).") + details)
             return
         }
+        do { self.clip = try publish(clip) }
+        catch { cancel("Couldn’t save the test: \(error.localizedDescription)"); return }
         phase = .ready
         recordingsChanged?()
         status = String(format: "%.1fs · Compare both takes", clip.durationSec)
@@ -273,11 +330,20 @@ final class Studio: ObservableObject {
             else { stopProcess(task) }
         }
         task = nil
+        if let staging { try? FileManager.default.removeItem(at: staging) }
+        staging = nil
+        target = nil
+        clip = nil
         phase = .idle
         level = 0
         status = reason == nil ? "Cancelled" : "Test failed"
         error = reason
         recordingsChanged?()
+    }
+
+    func interrupt(_ message: String = "Mic test stopped during sleep.") {
+        stopPlayback()
+        if busy { cancel(message) }
     }
 
     func discardRecordings() {
@@ -288,36 +354,83 @@ final class Studio: ObservableObject {
         status = "Compare your voice before and after."
     }
 
-    func play(_ track: Track) {
+    func play(_ track: Track, device: AudioDeviceInfo?) {
         if playing == track { stopPlayback(); return }
         stopPlayback()
-        guard let clip else { return }
+        guard phase == .ready, let clip else { return }
+        guard available(clip) else { return }
         error = nil
-        let player = Process()
-        player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-        player.arguments = [track == .original ? clip.original : clip.processed]
-        player.terminationHandler = { [weak self] finished in
-            Task { @MainActor in
-                guard let self, self.playback === finished else { return }
-                self.playback = nil
-                self.playing = nil
-                if finished.terminationStatus != 0 { self.error = "Couldn’t play \(track.rawValue)." }
+        guard let device, device.isEligibleSpeaker, !CoreAudioMonitor.isVirtualSpeakerUID(device.uid) else {
+            error = "Choose connected headphones or speakers in Settings."
+            return
+        }
+        let token = UUID()
+        playbackToken = token
+        playing = track
+        let url = URL(fileURLWithPath: track == .original ? clip.original : clip.processed)
+        let box = playback
+        playbackQueue.async { [weak self] in
+            do {
+                guard CoreAudioMonitor.stillConnected(device) else {
+                    throw NSError(domain: "app.crisp-local", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "The selected speaker disconnected."])
+                }
+                let file = try AVAudioFile(forReading: url)
+                let engine = AVAudioEngine()
+                let node = AVAudioPlayerNode()
+                let output = engine.outputNode.auAudioUnit
+                // Bind directly to the physical speaker AudioDeviceID so auditioning
+                // never routes through Crisp Speaker even when it is System Output.
+                try output.setDeviceID(device.id)
+                guard output.deviceID == device.id else {
+                    throw NSError(domain: "app.crisp-local", code: 2,
+                                  userInfo: [NSLocalizedDescriptionKey: "Couldn’t select the physical speaker."])
+                }
+                engine.attach(node)
+                engine.connect(node, to: engine.mainMixerNode, format: file.processingFormat)
+                engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+                try engine.start()
+                guard output.deviceID == device.id else {
+                    engine.stop()
+                    throw NSError(domain: "app.crisp-local", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "Audio output changed. Select your speaker again."])
+                }
+                box.stop()
+                box.engine = engine
+                node.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.playbackToken == token else { return }
+                        self.stopPlayback()
+                    }
+                }
+                node.play()
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.playbackToken == token else { return }
+                    self.error = error.localizedDescription
+                    self.stopPlayback()
+                }
             }
         }
-        do {
-            try player.run()
-            playback = player
-            playing = track
-        } catch { self.error = error.localizedDescription }
     }
 
     func stopPlayback() {
-        stopProcess(playback)
-        playback = nil
+        playbackToken = UUID()
         playing = nil
+        let box = playback
+        playbackQueue.async { box.stop() }
+    }
+
+    private func available(_ clip: Clip) -> Bool {
+        guard clip.urls.allSatisfy({ FileManager.default.isReadableFile(atPath: $0.path) }) else {
+            discardRecordings()
+            error = "Recording no longer available. Record another test."
+            return false
+        }
+        return true
     }
 
     func reveal() {
-        if let clip { NSWorkspace.shared.activateFileViewerSelecting(clip.urls) }
+        if phase == .ready, let clip, available(clip) { NSWorkspace.shared.activateFileViewerSelecting(clip.urls) }
     }
 }

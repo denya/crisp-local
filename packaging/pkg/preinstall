@@ -1,0 +1,10 @@
+#!/bin/sh
+# Installer.app prompts via must-close. The command-line installer skips it.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+if pgrep -f '^/Applications/Crisp\.app/Contents/(MacOS/Crisp|Helpers/crisp-df-native)( |$)' >/dev/null; then
+  echo "Quit Crisp Local and finish any calls before upgrading. No files have been replaced." >&2
+  exit 1
+else
+  [ "$?" -eq 1 ] || exit 1
+fi

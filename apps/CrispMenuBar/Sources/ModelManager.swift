@@ -24,8 +24,8 @@ enum OptionalModel: String, CaseIterable, Identifiable, Sendable {
     var sizeLabel: String {
         switch self {
         case .speakerGate: "~28 MB"
-        case .accentFast: "~395 MB"
-        case .accentCloned: "~420 MB"
+        case .accentFast: "~142 MB"
+        case .accentCloned: "~353 MB"
         }
     }
 
@@ -34,13 +34,13 @@ enum OptionalModel: String, CaseIterable, Identifiable, Sendable {
     struct File: Sendable {
         let path: String
         let bytes: Int64
-        let fallback: URL?
+        let sourceOverride: URL?
         var name: String { URL(fileURLWithPath: path).lastPathComponent }
 
-        init(_ path: String, _ bytes: Int64, fallback: String? = nil) {
+        init(_ path: String, _ bytes: Int64, sourceOverride: String? = nil) {
             self.path = path
             self.bytes = bytes
-            self.fallback = fallback.flatMap(URL.init(string:))
+            self.sourceOverride = sourceOverride.flatMap(URL.init(string:))
         }
     }
 
@@ -51,19 +51,18 @@ enum OptionalModel: String, CaseIterable, Identifiable, Sendable {
         case .speakerGate:
             return [File("campplus_cn_common.bin", 28_036_335)]
         case .accentFast:
-            return [File("DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth", 440_312_082),
-                    File("config_dit_mel_seed_uvit_whisper_small_wavenet.yml", 2_289)]
+            return [File("DiT_uvit_tat_xlsr_ema.pth", 142_112_203),
+                    File("config_dit_mel_seed_uvit_xlsr_tiny.yml", 2_100)]
         case .accentCloned:
             // Current upstream names used by Seed-VC's vc_wrapper and engine.py.
-            return [File("v2/cfm_model.pth", 353_349_694,
-                         fallback: "https://huggingface.co/Plachta/Seed-VC/resolve/main/v2/cfm_small.pth"),
-                    File("v2/config_v2.yaml", 2_895,
-                         fallback: "https://raw.githubusercontent.com/Plachtaa/seed-vc/main/configs/v2/vc_wrapper.yaml")]
+            return [File("v2/cfm_small.pth", 353_349_694),
+                    File("configs/v2/vc_wrapper.yaml", 2_895,
+                         sourceOverride: "https://raw.githubusercontent.com/Plachtaa/seed-vc/main/configs/v2/vc_wrapper.yaml")]
         }
     }
 
     func source(_ file: File) -> URL {
-        URL(string: "https://huggingface.co/\(repository)/resolve/main/\(file.path)")!
+        file.sourceOverride ?? URL(string: "https://huggingface.co/\(repository)/resolve/main/\(file.path)")!
     }
 }
 
@@ -77,6 +76,14 @@ private struct ModelStorage: Sendable {
 
     static func isLink(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
+
+    var unfinishedTakes: [URL] {
+        let entries = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return entries.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix(".take-") && UUID(uuidString: String(name.dropFirst(6))) != nil
+        }
     }
 
     func checkParents() throws {
@@ -125,9 +132,6 @@ private struct ModelStorage: Sendable {
                 if model == .accentCloned, !root.isEmpty,
                    let size = completeSize([snapshot.appendingPathComponent("v2/cfm_small.pth"),
                                             vendor.appendingPathComponent("configs/v2/vc_wrapper.yaml")]) { return size }
-                if model == .accentFast,
-                   let size = completeSize([snapshot.appendingPathComponent("DiT_uvit_tat_xlsr_ema.pth"),
-                                            snapshot.appendingPathComponent("config_dit_mel_seed_uvit_xlsr_tiny.yml")]) { return size }
             }
         }
         return nil
@@ -142,7 +146,9 @@ private struct ModelStorage: Sendable {
 
     func scan() -> Usage {
         var result = Usage()
-        if !Self.isLink(directory) { result.recordings = Self.bytes(recordings) }
+        if !Self.isLink(directory) {
+            result.recordings = unfinishedTakes.reduce(Self.bytes(recordings)) { $0 + Self.bytes($1) }
+        }
         let safe = (try? checkParents()) != nil
         for model in OptionalModel.allCases {
             let location = folder(model)
@@ -176,6 +182,7 @@ final class ModelManager: ObservableObject {
     var onDelete: ((OptionalModel) -> Void)?
     var beforeClearRecordings: (() -> Void)?
     private let storage: ModelStorage
+    private let supported: Set<OptionalModel>
     private let configuration: URLSessionConfiguration
     private var active: [OptionalModel: ModelDownload] = [:]
     private var revision = 0
@@ -186,16 +193,18 @@ final class ModelManager: ObservableObject {
     var downloading: Bool { !active.isEmpty }
 
     init(directory: URL = URL.applicationSupportDirectory.appendingPathComponent("CrispLocal", isDirectory: true),
-         root: String = "", cacheRoots: [URL]? = nil, configuration: URLSessionConfiguration = .ephemeral) {
+         root: String = "", supported: Set<OptionalModel> = [], cacheRoots: [URL]? = nil, configuration: URLSessionConfiguration = .ephemeral) {
         let env = ProcessInfo.processInfo.environment
         let home = env["HF_HOME"] ?? NSHomeDirectory() + "/.cache/huggingface"
         let cache = env["HF_HUB_CACHE"] ?? env["HUGGINGFACE_HUB_CACHE"] ?? home + "/hub"
         storage = ModelStorage(directory: directory, root: root, cacheRoots: cacheRoots ?? [URL(fileURLWithPath: cache)])
         self.configuration = configuration
+        self.supported = supported
         refreshSizes()
     }
 
     func state(_ model: OptionalModel) -> State { states[model] ?? .notInstalled }
+    func localBytes(_ model: OptionalModel) -> Int64 { usage.local[model] ?? 0 }
     func isExternal(_ model: OptionalModel) -> Bool { usage.external.contains(model) }
     func installed(_ model: OptionalModel) -> Bool {
         if case .installed = state(model) { return true }
@@ -224,8 +233,17 @@ final class ModelManager: ObservableObject {
         }
     }
 
+    func canDownload(_ model: OptionalModel) -> Bool { supported.contains(model) }
+
+    func prepareDirectory() throws -> URL {
+        guard !ModelStorage.isLink(directory) else { throw CocoaError(.fileWriteNoPermission) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+
     func download(_ model: OptionalModel) {
-        guard scanned, !installed(model), active[model] == nil else { return }
+        guard canDownload(model), scanned, !installed(model), active[model] == nil else { return }
         let folder = storage.folder(model)
         do {
             try storage.checkParents()
@@ -274,7 +292,10 @@ final class ModelManager: ObservableObject {
 
     func delete(_ model: OptionalModel) {
         if active[model] != nil { cancel(model); return }
-        guard !isExternal(model) else { return }
+        if isExternal(model) {
+            if localBytes(model) > 0 { removeFolder(model); refreshSizes() }
+            return
+        }
         onDelete?(model)
         states[model] = .notInstalled
         removeFolder(model)
@@ -286,6 +307,7 @@ final class ModelManager: ObservableObject {
         do {
             guard !ModelStorage.isLink(directory) else { throw CocoaError(.fileWriteNoPermission) }
             try removeIfPresent(storage.recordings)
+            for take in storage.unfinishedTakes { try removeIfPresent(take) }
             usage.recordings = 0
         } catch { storageError = error.localizedDescription }
         refreshSizes()
@@ -371,10 +393,6 @@ private final class ModelDownload: NSObject, @preconcurrency URLSessionDownloadD
         guard task === downloadTask else { return }
         guard let response = downloadTask.response as? HTTPURLResponse else {
             finish(.failed("Invalid server response.")); return
-        }
-        if response.statusCode == 404, let fallback = file.fallback, downloadTask.originalRequest?.url != fallback {
-            next(fallback)
-            return
         }
         guard response.statusCode == 200 else {
             finish(.failed("Couldn’t download \(file.name) (HTTP \(response.statusCode)).")); return

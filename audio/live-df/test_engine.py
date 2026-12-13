@@ -55,6 +55,36 @@ class TestDeepFilterEngine(unittest.TestCase):
         p95 = float(np.percentile(times_ms, 95))
         self.assertLess(p95, 3.0, f"DF3 p95 frame time too high: {p95:.2f} ms")
 
+    def test_adaptive_agc_c1_soft_limiter_and_gain(self) -> None:
+        agc = engine.AdaptiveAGC()
+        t = np.arange(engine.FRAME_LENGTH, dtype=np.float32) / float(engine.SAMPLE_RATE)
+        quiet = (0.006 * np.sin(2.0 * np.pi * 300.0 * t)).reshape(-1, 1)
+        out = quiet
+        for _ in range(80):
+            out = agc.process(quiet, 10.0)
+        self.assertGreater(float(np.sqrt(np.mean(out * out))), 0.04)
+        self.assertLessEqual(float(np.max(np.abs(out))), 0.951)
+
+        # Verify C1 continuity across frame boundary crossing 0.85 peak
+        agc.reset()
+        f1 = np.linspace(0.70, 0.849, engine.FRAME_LENGTH, dtype=np.float32).reshape(-1, 1)
+        f2 = np.linspace(0.8495, 0.9995, engine.FRAME_LENGTH, dtype=np.float32).reshape(-1, 1)
+        o1 = agc.process(f1, -5.0)
+        o2 = agc.process(f2, -5.0)
+        self.assertLess(abs(float(o2[0, 0] - o1[-1, 0])), 0.002)
+        self.assertLessEqual(float(o2[-1, 0]), 0.951)
+
+    def test_spectrum_meter_detects_1khz_band(self) -> None:
+        meter = engine.SpectrumMeter()
+        t = np.arange(engine.FRAME_LENGTH, dtype=np.float32) / float(engine.SAMPLE_RATE)
+        tone = (0.5 * np.sin(2.0 * np.pi * 1000.0 * t)).reshape(-1, 1)
+        bands = meter.bands(tone)
+        self.assertEqual(len(bands), 16)
+        peak_idx = int(np.argmax(bands))
+        self.assertGreaterEqual(peak_idx, 6)
+        self.assertLessEqual(peak_idx, 9)
+        self.assertGreater(bands[peak_idx], 0.6)
+
 
 if __name__ == "__main__":
     unittest.main()

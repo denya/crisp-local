@@ -212,6 +212,35 @@ static void *duplex(void *context) {
     }
     return NULL;
 }
+static void volumeCurve(void) {
+    AudioValueRange range;
+    GET(volume, kAudioLevelControlPropertyDecibelRange, range);
+    CHECK(range.mMinimum == -80 && range.mMaximum == 0);
+    const struct { Float32 scalar, db, gain; } cases[] = {
+        {0, -80, 0}, {0.0001f, -79.992f, 0}, {0.25f, -60, 0.001f},
+        {0.5f, -40, 0.01f}, {0.75f, -20, 0.1f}, {1, 0, 1}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        Float32 x = cases[i].scalar;
+        GET(volume, kAudioLevelControlPropertyConvertScalarToDecibels, x);
+        CHECK(fabsf(x - cases[i].db) < 1e-5f);
+        GET(volume, kAudioLevelControlPropertyConvertDecibelsToScalar, x);
+        CHECK(fabsf(x - cases[i].scalar) < 1e-6f);
+        for (int byDB = 0; byDB < 2; ++byDB) {
+            if (byDB) OK(SET(volume, kAudioLevelControlPropertyDecibelValue, cases[i].db));
+            else OK(SET(volume, kAudioLevelControlPropertyScalarValue, cases[i].scalar));
+            GET(volume, kAudioLevelControlPropertyScalarValue, x);
+            CHECK(fabsf(x - cases[i].scalar) < 1e-6f);
+            GET(volume, kAudioLevelControlPropertyDecibelValue, x);
+            CHECK(fabsf(x - cases[i].db) < 1e-5f);
+            io(speaker, WRITE, 0, src);
+            io(tap, READ, 0, dst);
+            for (int j = 0; j < Block * 2; ++j)
+                CHECK(fabsf(dst[j] - src[j] * cases[i].gain) < 1e-6f);
+        }
+    }
+    puts("PASS perceptual scalar/dB round trips and stereo gain (-80 to 0 dB)");
+}
 static void routing(void) {
     ID ids[] = {mic, sink, speaker, tap};
     for (int i = 0; i < 4; ++i) OK(API->StartIO(driver, ids[i], 1));
@@ -224,12 +253,27 @@ static void routing(void) {
     silence(mic, Block * 599);
     OK(API->StartIO(driver, sink, 1));
     silence(mic, Block * 599);
+    // A restarted writer can revisit old sample times without stopping IO.
+    io(sink, WRITE, 3 * Block, src);
+    io(sink, WRITE, 0, src);
+    silence(mic, 3 * Block);
+    io(sink, WRITE, 5 * Block, src);
+    silence(mic, 3 * Block);
+    src[0] = NAN; src[1] = INFINITY;
+    io(sink, WRITE, 6 * Block, src);
+    io(mic, READ, 6 * Block, dst);
+    CHECK(dst[0] == 0 && dst[1] == 0 && dst[2] == src[2]);
+    puts("PASS discontinuous clocks, stale tags and non-finite stereo input");
+    OK(API->StopIO(driver, sink, 1));
+    OK(API->StartIO(driver, sink, 1));
     loopback(speaker, tap, mic);
+    volumeCurve();
+    unsigned before = notifications;
     Float32 level = 0.5;
     OK(SET(volume, kAudioLevelControlPropertyScalarValue, level));
     io(speaker, WRITE, 0, src);
     io(tap, READ, 0, dst);
-    for (int i = 0; i < Block * 2; ++i) CHECK(dst[i] == src[i]*level);
+    for (int i = 0; i < Block * 2; ++i) CHECK(fabsf(dst[i] - src[i] * 0.01f) < 1e-6f);
     UInt32 flag = 1;
     OK(SET(mute, kAudioBooleanControlPropertyValue, flag));
     io(speaker, WRITE, Block, src);
@@ -237,7 +281,7 @@ static void routing(void) {
     flag = 0; level = 1;
     OK(SET(mute, kAudioBooleanControlPropertyValue, flag));
     OK(SET(volume, kAudioLevelControlPropertyScalarValue, level));
-    CHECK(notifications == 4);
+    CHECK(notifications - before == 4);
     pthread_t threads[2];
     CHECK(!pthread_create(&threads[0], NULL, duplex, &sink));
     CHECK(!pthread_create(&threads[1], NULL, duplex, &speaker));

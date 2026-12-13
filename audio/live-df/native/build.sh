@@ -5,6 +5,10 @@
 set -eu
 DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 DF_ROOT=$(CDPATH='' cd -- "$DIR/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$DIR/../../.." && pwd)
+
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.2}"
 
 mkdir -p "$DF_ROOT/.cache/native"
 
@@ -22,11 +26,13 @@ fi
 
 cd "$DIR"
 if [ "${CRISP_RELEASE:-0}" = 1 ]; then
+  SYSROOT=$(rustc --print sysroot)
   # Use the baseline Apple Silicon target and avoid embedding local panic paths.
   export CARGO_ENCODED_RUSTFLAGS
-  CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s' \
+  CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s\037%s' \
+    "--remap-path-prefix=$ROOT=/crisp" \
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-    "--remap-path-prefix=$DIR=/crisp-df-native")
+    "--remap-path-prefix=$SYSROOT=/rustc")
 else
   export RUSTFLAGS="-C target-cpu=native"
 fi

@@ -1,18 +1,19 @@
 #!/bin/sh
-# Build the app once, then package the same signed (and optionally stapled) copy.
+# Build Crisp.app once, then package the same signed (and optionally notarized/stapled) copy.
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 PKG_DIR="$ROOT/packaging/pkg"
-VERSION=1.1.0
+VERSION=1.2.0
 OUT="$ROOT/dist"
 APP_ID=
 INSTALLER_ID=
 AD_HOC=0
 NOTARIZE=0
+PKG_ONLY=0
 PORTAL=https://developer.apple.com/account/resources/certificates/add
 
 usage() {
-  echo "Usage: $0 [--version X.Y.Z] [--out-dir DIR] [--ad-hoc | [--sign-app IDENTITY] [--sign-installer IDENTITY] [--notarize]]" >&2
+  echo "Usage: $0 [--version X.Y.Z] [--out-dir DIR] [--pkg-only] [--ad-hoc | [--sign-app IDENTITY] [--sign-installer IDENTITY] [--notarize]]" >&2
   exit 64
 }
 fail() { echo "Error: $*" >&2; exit 1; }
@@ -24,6 +25,7 @@ while [ "$#" -gt 0 ]; do
     --sign-installer) [ -n "${2:-}" ] || usage; INSTALLER_ID=$2; shift ;;
     --ad-hoc) AD_HOC=1 ;;
     --notarize) NOTARIZE=1 ;;
+    --pkg-only) PKG_ONLY=1 ;;
     *) usage ;;
   esac
   shift
@@ -58,7 +60,7 @@ OUT=$(cd "$OUT" && pwd -P)
 WORK=$(mktemp -d /private/tmp/crisp-release.XXXXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
-NAME=Crisp-Local-$VERSION-arm64
+NAME=Crisp-$VERSION-arm64
 APP="$WORK/app/Crisp.app"
 DRIVER=CrispVirtualAudio.driver
 PKG="$WORK/$NAME.pkg"
@@ -67,7 +69,7 @@ mkdir -p "$WORK/driver" "$WORK/components" "$WORK/scripts" "$WORK/resources" "$W
 
 CRISP_BUILD_DIR="$WORK/app" "$ROOT/apps/CrispMenuBar/build.sh" --release --version "$VERSION" --sign "$APP_ID"
 if plutil -type CrispRepoRoot "$APP/Contents/Info.plist" >/dev/null 2>&1; then
-  fail "Unexpected CrispRepoRoot in release build."
+  fail "Unexpected repo root in release build."
 fi
 codesign --verify --deep --strict "$APP"
 if [ "$AD_HOC" = 0 ]; then
@@ -116,15 +118,18 @@ component() {
 }
 ditto "$APP/Contents/Resources/$DRIVER" "$WORK/driver/$DRIVER"
 cp "$PKG_DIR/postinstall" "$WORK/scripts/"
-component app /Applications app.crisp-local.menubar.pkg
+chmod 755 "$WORK/scripts/postinstall"
+mkdir -p "$WORK/app-scripts"
+install -m 755 "$PKG_DIR/preinstall" "$WORK/app-scripts/preinstall"
+component app /Applications app.crisp-local.menubar.pkg --scripts "$WORK/app-scripts"
 component driver /Library/Audio/Plug-Ins/HAL app.crisp-local.driver.pkg --scripts "$WORK/scripts"
 cat > "$WORK/resources/Welcome.txt" <<WELCOME
 Crisp Local $VERSION for Apple Silicon
 
-This installs Crisp in Applications and adds the Crisp virtual microphone and speaker. Quit Crisp and finish any calls first. Installation briefly interrupts audio on this Mac.
+This installs Crisp Local in Applications and adds the Crisp virtual microphone and speaker. Quit Crisp Local and finish any calls first. Installation briefly interrupts audio on this Mac.
 WELCOME
 cat > "$WORK/resources/Conclusion.txt" <<'CONCLUSION'
-Open Crisp from Applications. Allow microphone access when prompted, then choose your physical microphone in Crisp and select Crisp Microphone in your calling app.
+Open Crisp Local from Applications. Allow microphone access when prompted, then choose your physical microphone in Crisp Local and select Crisp Microphone and Crisp Speaker in your calling app.
 CONCLUSION
 productbuild --distribution "$PKG_DIR/distribution.xml" --resources "$WORK/resources" \
   --package-path "$WORK/components" "$WORK/unsigned.pkg"
@@ -138,18 +143,26 @@ else
   mv "$WORK/unsigned.pkg" "$PKG"
 fi
 
+if [ "$PKG_ONLY" = 1 ]; then
+  mv -f "$PKG" "$OUT/"
+  (cd "$OUT" && shasum -a 256 "$NAME.pkg" > SHA256SUMS.txt)
+  echo "Built $OUT/$NAME.pkg and $OUT/SHA256SUMS.txt"
+  exit 0
+fi
+
 ditto "$APP" "$WORK/image/Crisp.app"
 ln -s /Applications "$WORK/image/Applications"
 cp "$PKG_DIR/uninstall-crisp.sh" "$WORK/image/Uninstall Crisp.command"
+chmod 755 "$WORK/image/Uninstall Crisp.command"
 cat > "$WORK/image/README.txt" <<README
 Crisp Local $VERSION for Apple Silicon, macOS 14.2 or newer
 
 Drag Crisp to Applications and open it there. In Settings, install the Crisp
 audio driver before your first call. This requires an administrator password
 and briefly interrupts audio. Allow microphone access when prompted.
-Select your physical microphone in Crisp and Crisp Microphone in your call.
+Select your physical microphone in Crisp Local and Crisp Microphone / Crisp Speaker in your call.
 
-To remove the app and driver, quit Crisp and run Uninstall Crisp.command.
+To remove the app and driver, quit Crisp Local and run Uninstall Crisp.command.
 Your settings and downloaded models are kept unless you choose to delete them.
 README
 hdiutil create -volname "Crisp Local" -srcfolder "$WORK/image" -fs HFS+ -format UDZO "$DMG"
@@ -164,4 +177,5 @@ if [ "$NOTARIZE" = 1 ]; then
 fi
 hdiutil verify "$DMG"
 mv -f "$PKG" "$DMG" "$OUT/"
-echo "Built $OUT/$NAME.pkg and $OUT/$NAME.dmg"
+(cd "$OUT" && shasum -a 256 "$NAME.pkg" "$NAME.dmg" > SHA256SUMS.txt)
+echo "Built $OUT/$NAME.pkg, $OUT/$NAME.dmg, and $OUT/SHA256SUMS.txt"

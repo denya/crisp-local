@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PY="$ROOT/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  echo "Crisp live-accent environment not set up. Run ./audio/live-accent/setup.sh first." >&2
+  exit 1
+fi
+exec "$PY" -u "$ROOT/clone_accent.py" "$@"

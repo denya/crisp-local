@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import ServiceManagement
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
@@ -15,12 +17,15 @@ final class CrispController: ObservableObject {
                 self?.saveSettings()
             }
             var sliderOnlyCheck = oldValue
-            sliderOnlyCheck.micMix.strength = settings.micMix.strength
-            sliderOnlyCheck.speakerMix.strength = settings.speakerMix.strength
+            var comparable = settings
+            for key in [\AudioSettings.micMix, \.speakerMix] {
+                sliderOnlyCheck[keyPath: key].strength = 0
+                comparable[keyPath: key].strength = 0
+            }
             sliderOnlyCheck.attenuation = settings.attenuation
             sliderOnlyCheck.preservation = settings.preservation
             pendingReconcile?.cancel()
-            if sliderOnlyCheck == settings {
+            if sliderOnlyCheck == comparable {
                 pendingReconcile = Task { [weak self] in
                     do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                     self?.pendingReconcile = nil
@@ -40,6 +45,7 @@ final class CrispController: ObservableObject {
     }
     @Published var lastBanner: String?
     @Published private(set) var installingDriver = false
+    @Published private(set) var loadingDriver = false
     @Published private(set) var launchAtLogin: Bool
     @Published private(set) var references: [String] = []
     @Published private(set) var voices: [String] = []
@@ -48,11 +54,16 @@ final class CrispController: ObservableObject {
     let studio = Studio()
     let engines: Engines
     let models: ModelManager
-    private let prefsFile, launchAgentURL, crispLocalDir: URL
+    private let prefsFile, launchAgentURL, crispDir: URL
+    private let snapshotQueue = DispatchQueue(label: "app.crisp-local.snapshot", qos: .userInitiated)
+    private let halWatcher = CoreAudioServiceWatcher()
+    private var snapshotInFlight = false
     private var pollTimer: Timer?
+    private var wakeRefreshTask: Task<Void, Never>?
     private var settingsWindow: NSWindow?
     private var pendingSettings: Task<Void, Never>?
     private var pendingReconcile: Task<Void, Never>?
+    private var askingPermission = false
     private var sleeping = false
     private var quitting = false
     private var ensuring = Set<Side>()
@@ -65,17 +76,19 @@ final class CrispController: ObservableObject {
         let root = Engines.runtimeRoot()
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        prefsFile = support.appendingPathComponent("Crisp Audio Setup/devices.json")
-        crispLocalDir = support.appendingPathComponent("CrispLocal", isDirectory: true)
+        crispDir = support.appendingPathComponent("CrispLocal", isDirectory: true)
+        prefsFile = crispDir.appendingPathComponent("devices.json")
+        let legacyPrefsFile = support.appendingPathComponent("Crisp Audio Setup/devices.json")
         launchAgentURL = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/app.crisp-local.menubar.plist")
-        launchAtLogin = fm.fileExists(atPath: launchAgentURL.path)
+        launchAtLogin = Self.loginEnabled(launchAgentURL)
         engines = Engines(root: root)
-        models = ModelManager(directory: crispLocalDir, root: root)
+        models = ModelManager(directory: crispDir, root: root, supported: Set(OptionalModel.allCases.filter(engines.supports)))
         mic = AudioBridge(.mic, root: root)
         speaker = AudioBridge(.speaker, root: root)
-        var saved = AudioSettings.load(prefsFile, root: root)
-        if !engines.hasAccentRuntime { saved.disable(saved.mode.model) }
-        if !engines.hasSpeakerGate || !engines.hasAccentRuntime { saved.disable(.speakerGate) }
+        let loadFile = fm.fileExists(atPath: prefsFile.path) ? prefsFile : legacyPrefsFile
+        var saved = AudioSettings.load(loadFile, root: root)
+        if !engines.supports(saved.mode.model) { saved.disable(saved.mode.model) }
+        if !engines.hasSpeakerGate || !engines.supports(.speakerGate) { saved.disable(.speakerGate) }
         if saved.backend == .werman && !engines.hasWerman { saved.backend = .deepFilter }
         if saved.backend == .bvc && !engines.hasBVC { saved.backend = .deepFilter }
         settings = saved
@@ -84,22 +97,41 @@ final class CrispController: ObservableObject {
         models.beforeClearRecordings = { [weak self] in self?.studio.discardRecordings() }
         studio.recordingsChanged = { [weak self] in self?.models.refreshSizes() }
         refreshAssets()
+        halWatcher.start { [weak self] in
+            DispatchQueue.main.async { [weak self] in self?.refreshSnapshotNow() }
+        }
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.sleeping = true
-                self?.mic.stop("Off")
-                self?.speaker.stop("Off")
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sleeping = true
+                self.wakeRefreshTask?.cancel()
+                self.previewMic = false
+                self.studio.interrupt()
+                self.mic.stop("Off", sync: true)
+                self.speaker.stop("Off", sync: true)
             }
         }
         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.sleeping = false
-                self?.tick()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sleeping = false
+                self.tick()
+                // Bluetooth/USB audio devices can finish re-enumerating ~1-1.5 s after wake.
+                self.wakeRefreshTask?.cancel()
+                self.wakeRefreshTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                    self?.tick()
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.shutdown() }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self { self.launchAtLogin = Self.loginEnabled(self.launchAgentURL) }
+            }
         }
         let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -128,8 +160,32 @@ final class CrispController: ObservableObject {
 
     private func tick() {
         guard !sleeping, !quitting else { return }
+        guard !snapshotInFlight else { return }
+        snapshotInFlight = true
+        let excluded = Set([mic.pid, speaker.pid].compactMap { $0 })
+        snapshotQueue.async { [weak self] in
+            let current = CoreAudioMonitor.snapshot(excludingPIDs: excluded)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.snapshotInFlight = false
+                self.applySnapshot(current)
+            }
+        }
+    }
+
+    private func refreshSnapshotNow() {
+        guard !sleeping, !quitting else { return }
         let current = CoreAudioMonitor.snapshot(excludingPIDs: Set([mic.pid, speaker.pid].compactMap { $0 }))
+        applySnapshot(current)
+    }
+
+    private func applySnapshot(_ current: AudioSnapshot) {
+        guard !sleeping, !quitting else { return }
         if current != snapshot { snapshot = current }
+        if current.crispMicInUse && previewMic { previewMic = false }
+        if (studio.busy || studio.playing != nil) && (current.crispMicInUse || current.crispSpeakerInUse) {
+            studio.interrupt("Call detected. Mic test stopped.")
+        }
         reconcile()
     }
 
@@ -139,7 +195,7 @@ final class CrispController: ObservableObject {
         for bridge in [mic, speaker] {
             let side = bridge.side
             guard installed(side) else {
-                bridge.stop(onDisk(side) ? "Restart Mac to finish setup" : "Set up in Settings")
+                bridge.stop(loadingDriver ? "Loading audio driver…" : onDisk(side) ? "Restart Mac to finish setup" : "Set up in Settings")
                 continue
             }
             if snapshot.hasCrispDriver {
@@ -156,19 +212,41 @@ final class CrispController: ObservableObject {
             let active = side == .mic ? snapshot.crispMicInUse : snapshot.crispSpeakerInUse
             let names = side == .mic ? snapshot.activeInputAppNames : snapshot.activeOutputAppNames
             let preview = side == .mic && previewMic && !active
-            bridge.reconcile(engines.pipeline(settings, side: side, device: device, native: snapshot.hasCrispDriver),
-                             enabled: settings.enabled(side), needed: active || preview || !settings.autoDetect,
+            let needed = active || preview || !settings.autoDetect
+            if side == .mic && (needed || bridge.running) && !microphoneAllowed() { continue }
+            let route = engines.pipeline(settings, side: side, device: device, native: snapshot.hasCrispDriver)
+            bridge.reconcile(route, enabled: settings.enabled(side), needed: needed,
                              app: preview ? "Mic preview" : names.first,
-                             mix: engines.supportsMix(settings, side) ? settings.mix(side) : nil)
+                             mix: route.nativeControls || engines.supportsMix(settings, side) ? settings.mix(side) : nil)
         }
+    }
+
+    private func microphoneAllowed() -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return true
+        case .notDetermined:
+            mic.stop("Waiting for microphone access")
+            if !askingPermission {
+                askingPermission = true
+                Task { [weak self] in
+                    _ = await AVCaptureDevice.requestAccess(for: .audio)
+                    self?.askingPermission = false
+                    self?.tick()
+                }
+            }
+        default:
+            mic.stop("Microphone access denied")
+            if previewMic { lastBanner = Studio.permissionMessage; previewMic = false }
+        }
+        return false
     }
 
     // A saved optional route must not start a downloader on launch or
     // interrupt a call while weights are unavailable.
     private var effectiveSettings: AudioSettings {
         var result = settings
-        if !models.installed(result.mode.model) { result.disable(result.mode.model) }
-        if !models.installed(.speakerGate) { result.disable(.speakerGate) }
+        if !engines.supports(result.mode.model) || !models.installed(result.mode.model) { result.disable(result.mode.model) }
+        if !engines.supports(.speakerGate) || !models.installed(.speakerGate) { result.disable(.speakerGate) }
         return result
     }
 
@@ -217,6 +295,9 @@ final class CrispController: ObservableObject {
         quitting = true
         pendingReconcile?.cancel()
         pendingReconcile = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        halWatcher.stop()
         if let pendingSettings { pendingSettings.cancel(); saveSettings() }
         pollTimer?.invalidate()
         for model in OptionalModel.allCases { models.cancel(model) }
@@ -233,11 +314,12 @@ final class CrispController: ObservableObject {
     }
 
     func showSettings() {
+        launchAtLogin = Self.loginEnabled(launchAgentURL)
         refreshAssets()
         models.refreshSizes()
         if settingsWindow == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: CrispSettings(controller: self)))
-            window.title = "Crisp Settings"
+            window.title = "Crisp Local Settings"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.center()
@@ -260,9 +342,47 @@ final class CrispController: ObservableObject {
             .filter { $0.pathExtension.lowercased() == "wav" }
             .map(\.path)
             .sorted()
+        let enrolledVoice = crispDir.appendingPathComponent("my_voice_ref.wav").path
+        var voiceCandidates: [String] = []
+        if FileManager.default.isReadableFile(atPath: enrolledVoice) { voiceCandidates.append(enrolledVoice) }
+        voiceCandidates += localVoices
+        voiceCandidates.append(settings.voice)
         references = files(["wav"], including: [settings.target])
-        voices = files([], including: localVoices + [settings.voice])
+        voices = files([], including: voiceCandidates)
         adapters = files(["pt", "safetensors"], including: [settings.lora])
+    }
+
+    var canEnrollFromLastTest: Bool {
+        engines.hasCloneAccent && !studio.busy && FileManager.default.isReadableFile(atPath: crispDir.appendingPathComponent("studio-test/original.wav").path)
+    }
+
+    func enrollVoiceFromLastTest() {
+        let src = crispDir.appendingPathComponent("studio-test/original.wav")
+        let dst = crispDir.appendingPathComponent("my_voice_ref.wav")
+        let fm = FileManager.default
+        guard canEnrollFromLastTest else {
+            lastBanner = "Record a short Test Mic clip first."
+            return
+        }
+        do {
+            try fm.createDirectory(at: crispDir, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            if let attrs = try? fm.attributesOfItem(atPath: dst.path),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                lastBanner = "Refused symlinked voice reference path."
+                return
+            }
+            let tmp = crispDir.appendingPathComponent(".my_voice_ref.\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.copyItem(at: src, to: tmp)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            _ = try fm.replaceItemAt(dst, withItemAt: tmp)
+            settings.voice = dst.path
+            refreshAssets()
+            lastBanner = "Saved your voice reference (0600) for Cloned-Voice Accent."
+        } catch {
+            lastBanner = "Could not save voice reference: \(error.localizedDescription)"
+        }
     }
 
     func chooseAsset(_ key: WritableKeyPath<AudioSettings, String>) {
@@ -278,19 +398,46 @@ final class CrispController: ObservableObject {
         }
     }
 
+    static func legacyLoginMatches(_ url: URL, executable: String?) -> Bool {
+        guard let executable, let data = try? Data(contentsOf: url),
+              let item = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return false }
+        return item["RunAtLoad"] as? Bool == true && item["ProgramArguments"] as? [String] == [executable]
+    }
+
+    private static func loginEnabled(_ legacy: URL) -> Bool {
+        SMAppService.mainApp.status == .enabled || legacyLoginMatches(legacy, executable: Bundle.main.executableURL?.path)
+    }
+
     func setLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        defer { launchAtLogin = Self.loginEnabled(launchAgentURL) }
         do {
-            if enabled {
-                let item: [String: Any] = ["Label": "app.crisp-local.menubar", "RunAtLoad": true,
-                                           "ProgramArguments": [Bundle.main.executableURL!.path]]
-                try FileManager.default.createDirectory(at: launchAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try PropertyListSerialization.data(fromPropertyList: item, format: .xml, options: 0)
-                    .write(to: launchAgentURL, options: .atomic)
-            } else {
+            if enabled && service.status != .requiresApproval { try service.register() }
+            if enabled && service.status == .requiresApproval {
+                lastBanner = "Allow Crisp Local in System Settings → General → Login Items."
+                SMAppService.openSystemSettingsLoginItems()
+                return
+            }
+            if !enabled && [.enabled, .requiresApproval].contains(service.status) { try service.unregister() }
+            if FileManager.default.fileExists(atPath: launchAgentURL.path) {
                 try FileManager.default.removeItem(at: launchAgentURL)
             }
-            launchAtLogin = enabled
         } catch { lastBanner = error.localizedDescription }
+    }
+
+    static func driverCommand(_ path: String) -> Command {
+        // Keep spaces, quotes and shell metacharacters out of the script.
+        let script = """
+        on run argv
+            do shell script (quoted form of (item 1 of argv)) with administrator privileges
+        end run
+        """
+        return Command(path: "/usr/bin/osascript", args: ["-e", script, path])
+    }
+
+    static func installFailure(_ code: Int32, _ message: String) -> String? {
+        guard code != 0, !message.contains("(-128)") else { return nil }
+        return message.isEmpty ? "Driver installation failed." : message
     }
 
     func installDriver() {
@@ -300,13 +447,7 @@ final class CrispController: ObservableObject {
             lastBanner = "Missing installer at " + path
             return
         }
-        // Pass the path as data, including spaces, quotes or backslashes.
-        let script = """
-        on run argv
-            do shell script (quoted form of (item 1 of argv)) with administrator privileges
-        end run
-        """
-        let command = Command(path: "/usr/bin/osascript", args: ["-e", script, path])
+        let command = Self.driverCommand(path)
         installingDriver = true
         var failure = ""
         do {
@@ -314,10 +455,27 @@ final class CrispController: ObservableObject {
                 failure += line + "\n"
             } onExit: { [weak self] code in
                 guard let self else { return }
-                self.installingDriver = false
-                if code == 0 { self.tick() }
-                else if !failure.contains("(-128)") {
-                    self.lastBanner = failure.isEmpty ? "Driver installation failed." : failure
+                if code == 0 {
+                    self.loadingDriver = true
+                    self.reconcile()
+                    // coreaudiod restarts asynchronously after install; poll for up to 5 s
+                    // instead of leaving the UI stuck on "Restart Mac".
+                    Task { @MainActor [weak self] in
+                        defer {
+                            self?.installingDriver = false
+                            self?.loadingDriver = false
+                            self?.reconcile()
+                        }
+                        let deadline = ContinuousClock.now + .seconds(5)
+                        while let self, !self.snapshot.hasCrispDriver, ContinuousClock.now < deadline {
+                            self.refreshSnapshotNow()
+                            if self.snapshot.hasCrispDriver { break }
+                            try? await Task.sleep(until: min(deadline, .now + .milliseconds(300)), clock: .continuous)
+                        }
+                    }
+                } else {
+                    self.installingDriver = false
+                    if let message = Self.installFailure(code, failure) { self.lastBanner = message }
                 }
             }
         } catch {
@@ -327,6 +485,13 @@ final class CrispController: ObservableObject {
     }
 
     func record() {
-        studio.record(root: repoRoot, settings: effectiveSettings, device: resolved(.mic), directory: crispLocalDir)
+        refreshSnapshotNow()
+        guard !studio.busy else { return }
+        if snapshot.crispMicInUse || snapshot.crispSpeakerInUse {
+            lastBanner = "Finish your call before recording a mic test."
+            return
+        }
+        previewMic = false
+        studio.record(root: repoRoot, settings: effectiveSettings, device: resolved(.mic), directory: crispDir)
     }
 }

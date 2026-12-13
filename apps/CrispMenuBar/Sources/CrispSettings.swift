@@ -16,7 +16,9 @@ struct CrispSettings: View {
             TabView {
                 quality.tabItem { Label("Audio & Quality", systemImage: "slider.horizontal.3") }
                 routing.tabItem { Label("Devices & Routing", systemImage: "hifispeaker.2") }
-                experimental.tabItem { Label("Voice & Accent", systemImage: "flask") }
+                if controller.engines.hasAccentRuntime {
+                    experimental.tabItem { Label("Voice & Accent", systemImage: "flask") }
+                }
                 storage.tabItem { Label("Models & Storage", systemImage: "internaldrive") }
             }
             .formStyle(.grouped)
@@ -41,23 +43,25 @@ struct CrispSettings: View {
             Section("Speaker") {
                 QuickMix(mix: settings.speakerMix, side: .speaker, showStrength: true)
             }
-            Section("Noise Engine") {
-                Picker("Microphone backend", selection: settings.backend) {
-                    Text(controller.engines.hasNativeDF ? "DeepFilterNet3 (Native Rust · default)" : "DeepFilterNet3 (default)").tag(Backend.deepFilter)
-                    if controller.engines.hasSpeakerGate {
-                        Text("DeepFilterNet3 + My Voice Lock (Speaker Gate)").tag(Backend.speakerGate)
-                            .disabled(!models.installed(.speakerGate) || !controller.engines.hasAccentRuntime)
+            if controller.engines.hasAccentRuntime || controller.engines.hasWerman || controller.engines.hasBVC {
+                Section("Noise Engine") {
+                    Picker("Microphone backend", selection: settings.backend) {
+                        Text(controller.engines.hasNativeDF ? "DeepFilterNet3 (Native Rust · default)" : "DeepFilterNet3 (default)").tag(Backend.deepFilter)
+                        if controller.engines.hasSpeakerGate {
+                            Text("DeepFilterNet3 + My Voice Lock (Speaker Gate)").tag(Backend.speakerGate)
+                                .disabled(!models.installed(.speakerGate) || !controller.engines.hasAccentRuntime)
+                        }
+                        if controller.engines.hasWerman { Text("Werman (Legacy)").tag(Backend.werman) }
+                        if controller.engines.hasBVC { Text("Personal-Voice BVC").tag(Backend.bvc) }
                     }
-                    Text("Werman (Legacy)").tag(Backend.werman).disabled(!controller.engines.hasWerman)
-                    if controller.engines.hasBVC { Text("Personal-Voice BVC").tag(Backend.bvc) }
-                }
-                ModelRow(models: models, model: .speakerGate, compact: true)
-                if !controller.engines.hasAccentRuntime {
-                    Text("My Voice Lock also requires the developer voice engine and an enrolled voiceprint.")
-                        .font(.callout).foregroundStyle(.secondary)
-                } else if !controller.engines.hasSpeakerGate {
-                    Text("To enable My Voice Lock, enroll your voice with audio/live-df/enroll_voice.py.")
-                        .font(.callout).foregroundStyle(.secondary)
+                    ModelRow(models: models, model: .speakerGate, compact: true)
+                    if !controller.engines.hasAccentRuntime {
+                        Text("My Voice Lock also requires the developer voice engine and an enrolled voiceprint.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if !controller.engines.hasSpeakerGate {
+                        Text("To enable My Voice Lock, enroll your voice with audio/live-df/enroll_voice.py.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -81,6 +85,9 @@ struct CrispSettings: View {
                             let ready = side == .mic ? controller.snapshot.hasCrispMicAlias : controller.snapshot.hasCrispSpeakerAlias
                             Text(ready ? "Connected (" + side.cable + ")" : "Connecting " + side.cable + "…")
                                 .foregroundStyle(ready ? CrispStyle.green : Color.secondary)
+                        } else if controller.loadingDriver {
+                            Text("Loading audio driver…")
+                                .foregroundStyle(.secondary)
                         } else {
                             Text(controller.onDisk(side) ? "Restart Mac to finish setup" : "Not installed")
                                 .foregroundStyle(.secondary)
@@ -119,38 +126,48 @@ struct CrispSettings: View {
 
     private var experimental: some View {
         let model = controller.settings.mode.model
-        let available = controller.engines.hasAccentRuntime && models.installed(model)
+        let available = controller.engines.supports(model) && models.installed(model)
         return Form {
             Section {
                 Toggle("Microphone", isOn: settings.micAccent).disabled(!available && !controller.settings.micAccent)
                 Toggle("Speaker", isOn: settings.speakerAccent).disabled(!available && !controller.settings.speakerAccent)
-                Text(controller.engines.hasAccentRuntime
+                Text(controller.engines.supports(model)
                      ? "Conversion replaces noise cancellation on the selected route and can add delay."
-                     : "Accent conversion requires the developer voice engine. This build can download and manage the weights only.")
+                     : "Install the developer runtime for this mode before using accent conversion.")
                     .font(.callout).foregroundStyle(.secondary)
             } header: {
-                Label("Experimental: Accent Conversion", systemImage: "flask").foregroundStyle(.purple)
+                Label("Experimental: Accent Conversion", systemImage: "flask")
             }
             Section("Voice & Accent") {
                 Picker("Mode", selection: settings.mode) {
                     ForEach(AccentMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
                 }
                 .onChange(of: model) { _, selected in
-                    if !models.installed(selected) { controller.settings.disable(selected) }
+                    if !controller.engines.supports(selected) || !models.installed(selected) { controller.settings.disable(selected) }
                 }
                 ModelRow(models: models, model: model, compact: true)
                 asset("Target Accent Reference", paths: controller.references, key: \.target, empty: "Default (US English)")
-                asset("My Cloned Voice", paths: controller.voices, key: \.voice, empty: "Use recorded voice for tests")
-                    .disabled(controller.settings.mode != .cloneAccent)
-                LabeledContent("Voice Preservation") {
-                    Slider(value: settings.preservation, in: 0...1, step: 0.01)
-                        .accessibilityLabel("Voice Preservation")
-                    Text(controller.settings.preservation, format: .percent.precision(.fractionLength(0)))
-                        .monospacedDigit().frame(width: 45)
+                if controller.settings.mode == .cloneAccent {
+                    asset("My Cloned Voice", paths: controller.voices, key: \.voice, empty: "Auto-capture from speech")
+                    if controller.canEnrollFromLastTest {
+                        HStack {
+                            Spacer()
+                            Button("Use Last Test Mic Clip as My Voice") {
+                                controller.enrollVoiceFromLastTest()
+                            }
+                        }
+                    }
+                    Text("Clause-buffered (~1.0–1.8 s after pause): native Core ML Parakeet → Kokoro-82M → Seed-VC v2 voice clone. Incoming callers automatically preserve their own voice.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("Voice Preservation") {
+                        Slider(value: settings.preservation, in: 0...1, step: 0.01)
+                            .accessibilityLabel("Voice Preservation")
+                        Text(controller.settings.preservation, format: .percent.precision(.fractionLength(0)))
+                            .monospacedDigit().frame(width: 45)
+                    }
+                    asset("LoRA adapter", paths: controller.adapters, key: \.lora, empty: "None")
                 }
-                .disabled(controller.settings.mode == .cloneAccent)
-                asset("LoRA adapter", paths: controller.adapters, key: \.lora, empty: "None")
-                    .disabled(controller.settings.mode == .cloneAccent)
             }
         }
     }
@@ -165,13 +182,17 @@ struct CrispSettings: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            Section("Optional Models") {
-                ForEach(OptionalModel.allCases) { model in
-                    ModelRow(models: models, model: model)
-                }
-                if !controller.engines.hasAccentRuntime {
-                    Text("These weights require the developer voice engine to run. Crisp downloads them only when you choose Download.")
-                        .font(.callout).foregroundStyle(.secondary)
+            if controller.engines.hasAccentRuntime || models.modelBytes > 0 {
+                Section("Optional Models") {
+                    ForEach(OptionalModel.allCases) { model in
+                        if models.canDownload(model) || models.localBytes(model) > 0 {
+                            ModelRow(models: models, model: model)
+                        }
+                    }
+                    if !controller.engines.hasAccentRuntime {
+                        Text("These files are for the developer build only. You can delete them here.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
             }
             Section("Storage & Cleanup") {
@@ -185,18 +206,19 @@ struct CrispSettings: View {
                 HStack {
                     Button("Reveal Folder in Finder") {
                         do {
-                            try FileManager.default.createDirectory(at: models.directory, withIntermediateDirectories: true)
-                            NSWorkspace.shared.open(models.directory)
+                            if !NSWorkspace.shared.open(try models.prepareDirectory()) {
+                                models.storageError = "Couldn’t open the Crisp Local folder in Finder."
+                            }
                         } catch { models.storageError = error.localizedDescription }
                     }
                     Spacer()
-                    Button("Clear All Models & Cache…", role: .destructive) { confirmCleanup = true }
+                    Button("Clear Models & Recordings…", role: .destructive) { confirmCleanup = true }
                         .disabled(models.totalBytes == 0 && !models.downloading)
                         .alert("Clear all models and test recordings?", isPresented: $confirmCleanup) {
                             Button("Cancel", role: .cancel) {}
                             Button("Clear All", role: .destructive, action: models.clearAllModels)
                         } message: {
-                            Text("This cancels downloads and removes \(ModelManager.format(models.totalBytes)) from Crisp. The built-in engine and shared caches are kept.")
+                            Text("This cancels downloads and removes \(ModelManager.format(models.totalBytes)) from Crisp Local. The built-in engine and shared caches are kept.")
                         }
                 }
             }
@@ -206,11 +228,11 @@ struct CrispSettings: View {
 
     private func displayName(_ path: String) -> String {
         switch URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent {
-        case "neutral-en-us": "US English (Samantha)"
-        case "en-us-ralph": "US English (Ralph)"
-        case "en-gb-daniel": "British English (Daniel)"
-        case "en-au-karen": "Australian English (Karen)"
-        case "en-ie-moira": "Irish English (Moira)"
+        case "neutral-en-us": "US English"
+        case "en-us-ralph": "US English (alternate)"
+        case "en-gb-daniel": "British English"
+        case "en-au-karen": "Australian English"
+        case "en-ie-moira": "Irish English"
         case "my_voice_ref": "My Voice (Enrolled)"
         default: URL(fileURLWithPath: path).lastPathComponent
         }
@@ -248,13 +270,14 @@ private struct ModelRow: View {
                 if models.scanned {
                     switch models.state(model) {
                     case .notInstalled, .failed:
-                        Button("Download") { models.download(model) }
+                        if models.canDownload(model) { Button("Download") { models.download(model) } }
                     case .downloading:
                         Button("Cancel") { models.cancel(model) }
                     case .installed:
-                        if !compact && !models.isExternal(model) {
-                            Button("Delete", role: .destructive) { models.delete(model) }
-                        }
+                        EmptyView()
+                    }
+                    if !compact && models.localBytes(model) > 0 && !models.downloading {
+                        Button("Delete", role: .destructive) { models.delete(model) }
                     }
                 }
             }
@@ -262,7 +285,7 @@ private struct ModelRow: View {
                 ProgressView(value: progress).progressViewStyle(.linear).accessibilityLabel(model.title)
             }
             if case let .failed(message) = models.state(model) {
-                Text(message).font(.caption).foregroundStyle(.red).lineLimit(3)
+                Text(message).font(.caption).foregroundStyle(CrispStyle.error).textSelection(.enabled)
             }
         }
         .padding(.vertical, 2)
@@ -274,11 +297,12 @@ private struct ModelRow: View {
         } else {
             switch models.state(model) {
             case .notInstalled, .failed:
-                Text("Not downloaded · " + model.sizeLabel).foregroundStyle(.secondary)
+                Text(models.localBytes(model) > 0 ? "Old or incomplete files · " + ModelManager.format(models.localBytes(model))
+                     : "Not downloaded · " + model.sizeLabel).foregroundStyle(.secondary)
             case .downloading(_, let detail):
                 Text(detail).monospaced()
             case .installed(let bytes):
-                Label((models.isExternal(model) ? "Local cache · " : "Installed · ") + ModelManager.format(bytes),
+                Label((models.isExternal(model) ? "Local cache · " : "Downloaded · ") + ModelManager.format(bytes),
                       systemImage: "checkmark.circle.fill").foregroundStyle(CrispStyle.green)
             }
         }

@@ -27,7 +27,7 @@ struct RouteCard: View {
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(Color.purple.opacity(0.18), in: Capsule())
-                                .foregroundStyle(.purple)
+                                .foregroundStyle(.primary)
                         }
                     }
                     Text(bridge.status)
@@ -103,6 +103,7 @@ struct MixSlider: View {
             Text(title)
             Spacer(minLength: 8)
             Slider(value: Binding(get: { value }, set: { value = $0.rounded() }), in: range)
+                .accessibilityLabel(title)
                 .frame(width: 150)
                 .controlSize(.small)
             Text("\(Int(value)) \(unit)")

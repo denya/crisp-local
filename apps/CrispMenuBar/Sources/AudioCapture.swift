@@ -129,16 +129,64 @@ final class AudioCapture: @unchecked Sendable {
     }
 
     private func writeClip(_ url: URL) throws -> Double {
-        guard !samples.isEmpty, let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-              let destination = buffer.floatChannelData?[0] else { throw CocoaError(.fileReadCorruptFile) }
-        buffer.frameLength = buffer.frameCapacity
-        destination.update(from: samples, count: samples.count)
-        let file = try AVAudioFile(forWriting: url, settings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
-        ])
-        try file.write(from: buffer)
-        return Double(samples.count) / Double(rate)
+        try Self.validateTake(samples, rate: rate)
+        return try Self.writePCM16WAV(samples: samples, sampleRate: rate, to: url)
+    }
+
+    enum TakeError: LocalizedError {
+        case short, silent
+        var errorDescription: String? {
+            switch self {
+            case .short: return "Recording too short. Speak for at least 0.1 seconds and try again."
+            case .silent: return "No audio received. Check microphone access, the input device and mute."
+            }
+        }
+    }
+
+    static func validateTake(_ samples: [Float], rate: Int) throws {
+        guard samples.count >= rate / 10 else { throw TakeError.short }
+        guard samples.contains(where: { $0.isFinite && abs($0) >= 0.5 / 32767 }) else { throw TakeError.silent }
+    }
+
+    static func writePCM16WAV(samples: [Float], sampleRate: Int, to url: URL) throws -> Double {
+        guard !samples.isEmpty, sampleRate > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let dataBytes = UInt32(samples.count * MemoryLayout<Int16>.size)
+        let byteRate = UInt32(sampleRate * MemoryLayout<Int16>.size)
+        var wav = Data()
+        wav.reserveCapacity(44 + Int(dataBytes))
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        wav.append(contentsOf: "RIFF".utf8)
+        appendLE(UInt32(36) &+ dataBytes)
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(UInt16(1))
+        appendLE(UInt32(sampleRate))
+        appendLE(byteRate)
+        appendLE(UInt16(2))
+        appendLE(UInt16(16))
+        wav.append(contentsOf: "data".utf8)
+        appendLE(dataBytes)
+        for sample in samples {
+            let clamped = sample.isFinite ? max(-1.0, min(1.0, sample)) : 0.0
+            let scaled = (clamped * 32767.0).rounded()
+            let pcm = Int16(max(-32768.0, min(32767.0, scaled)))
+            appendLE(pcm)
+        }
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        try wav.write(to: tmp, options: [])
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        _ = try fm.replaceItemAt(url, withItemAt: tmp, options: .usingNewMetadataOnly)
+        return Double(samples.count) / Double(sampleRate)
     }
 }

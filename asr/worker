@@ -1,0 +1,12 @@
+#!/bin/bash
+# Persistent Core ML Parakeet TDT v3 JSON-lines ASR worker (100% local, zero network).
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")" && pwd)
+exe="$root/.build/release/LocalASR"
+[[ -x "$exe" ]] || { echo "Missing LocalASR. Run ./asr/build first (see asr/README.md)." >&2; exit 69; }
+model=${CRISP_PARAKEET_MODEL:-"$HOME/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"}
+for f in Encoder.mlmodelc Decoder.mlmodelc Preprocessor.mlmodelc JointDecisionv3.mlmodelc parakeet_vocab.json; do
+  [[ -e "$model/$f" ]] || { echo "Incomplete/legacy local Parakeet V3 cache: missing $f in $model. See asr/README.md." >&2; exit 66; }
+done
+exec "$exe" --worker "$model"

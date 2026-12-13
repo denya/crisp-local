@@ -15,6 +15,9 @@ Real-time, 100% local streaming English accent neutralization powered by **Seed-
 | `v2-accent` | v2 HuBERT-BSQ2048 + CFM + BigVGAN | 360 ms / 4 | **214.6 ms** | **222.1 ms** | **0.596** | **634.6 ms** | Yes | **0.0%** (24/24) |
 | `clarity` | v1 Whisper-small + DiT + BigVGAN | 360 ms / 4 | **253.5 ms** | **259.0 ms** | **0.704** | **673.5 ms** | Yes | **0.0%** (24/24) |
 | `v2-accent --convert-style` | v2 BSQ32 + 12L AR + CFM + BigVGAN | Utterance / 10 | 5093.9 ms / 9.17s | — | 0.556 | ~1.3s+ / clause | Offline / Clause | 4.2% (23/24; 0.0% in deterministic run) |
+| `clone-accent` (`crisp-clone-accent`) | Core ML Parakeet → Kokoro-82M → Seed-VC v2 CFM | Clause / 10 | 117.5 ms ASR + Kokoro + CFM | — | 0.727 | ~0.9–1.5s post-clause | Clause Streaming | **0.0%** (24/24) |
+
+> **Cloned-Voice Accent (`crisp-clone-accent`)**: For genuine native English phonology (`us`, `gb`, `au`, `ie`) rendered in the speaker's own voice without AR hallucinations, run `./audio/live-accent/setup-clone-accent.sh` (installs `kokoro-onnx` + Kokoro-82M v1.0 int8 locally) alongside our native Swift Core ML Parakeet worker (`./asr/worker`). On the Speaker route, `--preserve-caller-voice` dynamically locks onto the remote caller's own voice timbre instead of cloning callers into your voice.
 
 > **Seed-VC v2 `convert_style` Note**: Seed-VC v2 runs cleanly on Apple Silicon MPS without crashes. Its streaming **CFM + BSQ-2048** path (`--preset v2-accent`) is real-time safe at **214.6 ms/block (RTF 0.596, 634.6 ms e2e, 0.0% WER)** — faster than `clarity` while using a tighter discrete content bottleneck. Its autoregressive **AR+CFM** path (`--preset v2-accent --convert-style`) decodes ~150–178 tok/s on MPS (~906 ms AR alone on a 1.5s window, ~3.39s AR on 9.17s audio), so it is exposed for utterance/offline `--benchmark` use rather than sub-700 ms chunk streaming.
 
@@ -24,10 +27,13 @@ Real-time, 100% local streaming English accent neutralization powered by **Seed-
 # 1. One-time isolated setup inside audio/live-accent/.venv
 ./audio/live-accent/setup.sh
 
-# 2. Benchmark streaming presets (fast / v2-accent) or Variant A cloned-voice accent
+# 1b. Optional: install Kokoro-82M studio TTS + UK/AU/IE references for Cloned-Voice Accent
+./audio/live-accent/setup-clone-accent.sh
+
+# 2. Benchmark streaming presets (fast / clarity / v2-accent) or Cloned-Voice Accent
 ./audio/live-accent/crisp-accent --preset fast --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav
 ./audio/live-accent/crisp-accent --preset v2-accent --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav
-./audio/live-accent/.venv/bin/python audio/live-accent/clone_accent.py --benchmark --accent gb --input path/to/speech.wav --output /tmp/out.wav
+./audio/live-accent/crisp-clone-accent --accent us --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav --output audio/live-accent/.cache/out-clone-us.wav
 
 # 3. Load an accent LoRA adapter (0.0 ms runtime overhead)
 ./audio/live-accent/crisp-accent --preset fast --lora path/to/accent_lora.safetensors --benchmark --input audio/live-accent/.cache/test-accented-en-in.wav

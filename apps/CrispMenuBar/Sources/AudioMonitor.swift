@@ -33,19 +33,19 @@ struct AudioDeviceInfo: Identifiable, Hashable {
     }
 
     var isSupportedInputRate: Bool {
-        [8000, 16000, 24000, 32000, 44100, 48000, 88200, 96000].contains(inRate)
+        [8000, 16000, 24000, 32000, 44100, 48000, 88200, 96000, 192000].contains(inRate)
     }
 
     var isSupportedOutputRate: Bool {
-        [16000, 24000, 32000, 44100, 48000, 88200, 96000].contains(outRate)
+        [8000, 16000, 24000, 32000, 44100, 48000, 88200, 96000, 192000].contains(outRate)
     }
 
     var isEligibleMic: Bool {
-        isPhysical && isAlive && inChannels > 0 && isSupportedInputRate
+        !uid.isEmpty && isPhysical && isAlive && inChannels > 0 && isSupportedInputRate
     }
 
     var isEligibleSpeaker: Bool {
-        isPhysical && isAlive && outChannels > 0 && isSupportedOutputRate
+        !uid.isEmpty && isPhysical && isAlive && outChannels > 0 && isSupportedOutputRate
     }
 
     var transportBadge: String {
@@ -130,7 +130,7 @@ final class CoreAudioMonitor {
         guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &sz) == noErr, sz > 0, sz % 4 == 0 else { return [] }
         var arr = [AudioObjectID](repeating: 0, count: Int(sz / 4))
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &sz, &arr) == noErr else { return [] }
-        return arr
+        return Array(arr.prefix(Int(sz / 4)))
     }
 
     private static func deviceID(forUID uid: String) -> AudioDeviceID {
@@ -157,6 +157,16 @@ final class CoreAudioMonitor {
         return ids
     }
 
+    static func stillConnected(_ device: AudioDeviceInfo) -> Bool {
+        let id = deviceID(forUID: device.uid)
+        guard id != AudioDeviceID(kAudioObjectUnknown), id == device.id else { return false }
+        return getUInt32(id, kAudioDevicePropertyDeviceIsAlive) != 0
+    }
+
+    static func isVirtualSpeakerUID(_ uid: String) -> Bool {
+        uid == crispDriverSpeakerUID || uid == crispSpeakerAliasUID || uid == blackHole16chUID
+    }
+
     private static func streamStats(_ id: AudioDeviceID, input: Bool) -> (channels: Int, rate: Int) {
         let scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
         let streams = getIDs(id, kAudioDevicePropertyStreams, scope)
@@ -168,7 +178,7 @@ final class CoreAudioMonitor {
             var addr = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyVirtualFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
             if AudioObjectGetPropertyData(s, &addr, 0, nil, &sz, &fmt) == noErr {
                 ch += Int(fmt.mChannelsPerFrame)
-                if rate == 0 { rate = Int(round(fmt.mSampleRate)) }
+                if rate == 0, (1...384000).contains(fmt.mSampleRate) { rate = Int(round(fmt.mSampleRate)) }
             }
         }
         return (ch, rate)
@@ -182,6 +192,25 @@ final class CoreAudioMonitor {
         let loaded = Set(devices.filter(\.isAlive).map(\.uid))
         return [crispDriverMicUID, crispDriverMicSinkUID, crispDriverSpeakerUID, crispDriverSpeakerTapUID]
             .allSatisfy(loaded.contains)
+    }
+
+    static func clientIDs(native: Bool, device: AudioDeviceID, alias: AudioDeviceID, cable: AudioDeviceID) -> [AudioDeviceID] {
+        (native ? [device] : [alias, cable]).filter { $0 != 0 }
+    }
+
+    static func appName(bundle: String, localized: String?) -> String {
+        let id = bundle.lowercased()
+        for (prefix, name) in [("com.google.chrome", "Google Chrome"), ("us.zoom.xos", "Zoom"),
+                               ("us.zoom.caphost", "Zoom"),
+                               ("com.apple.facetime", "FaceTime"), ("com.apple.avconferenced", "FaceTime"),
+                               ("com.hnc.discord", "Discord"),
+                               ("com.microsoft.teams", "Microsoft Teams"), ("com.microsoft.teams2", "Microsoft Teams"),
+                               ("com.tinyspeck.slackmacgap", "Slack"),
+                               ("com.apple.safari", "Safari"), ("org.mozilla.firefox", "Firefox"),
+                               ("company.thebrowser.browser", "Arc")] {
+            if id == prefix || id.hasPrefix(prefix + ".") { return name }
+        }
+        return localized ?? bundle.split(separator: ".").last.map(String.init) ?? "Call app"
     }
 
     static func snapshot(excludingPIDs: Set<pid_t>) -> AudioSnapshot {
@@ -222,8 +251,9 @@ final class CoreAudioMonitor {
 
         let nativeMic = devs.first { $0.uid == crispDriverMicUID }?.id ?? 0
         let nativeSpeaker = devs.first { $0.uid == crispDriverSpeakerUID }?.id ?? 0
-        let micIDs = [nativeMic, micAliasID, bh2ID].filter { $0 != 0 }
-        let speakerIDs = [nativeSpeaker, spkAliasID, bh16ID].filter { $0 != 0 }
+        let native = driverLoaded(devs)
+        let micIDs = clientIDs(native: native, device: nativeMic, alias: micAliasID, cable: bh2ID)
+        let speakerIDs = clientIDs(native: native, device: nativeSpeaker, alias: spkAliasID, cable: bh16ID)
 
         // A running browser on a different device is not a Crisp call. Match both
         // direction and device, excluding our own bridge even on the raw cables.
@@ -244,14 +274,12 @@ final class CoreAudioMonitor {
             let speaker = uses(false, devices: speakerIDs)
             guard mic || speaker else { continue }
             let bundle = getString(obj, kAudioProcessPropertyBundleID)
-            let name = bundle.lowercased().contains("google.chrome") ? "Google Chrome" :
-                NSRunningApplication(processIdentifier: pid)?.localizedName ??
-                bundle.split(separator: ".").last.map(String.init) ?? "Call app"
+            let name = appName(bundle: bundle, localized: NSRunningApplication(processIdentifier: pid)?.localizedName)
             if mic && !activeInputApps.contains(name) { activeInputApps.append(name) }
             if speaker && !activeOutputApps.contains(name) { activeOutputApps.append(name) }
         }
-        let crispMicInUse = !activeInputApps.isEmpty || [nativeMic, micAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
-        let crispSpeakerInUse = !activeOutputApps.isEmpty || [nativeSpeaker, spkAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
+        let crispMicInUse = !activeInputApps.isEmpty || [native ? nativeMic : micAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
+        let crispSpeakerInUse = !activeOutputApps.isEmpty || [native ? nativeSpeaker : spkAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
 
         let fm = FileManager.default
         let hasBH2Disk = fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
@@ -259,7 +287,7 @@ final class CoreAudioMonitor {
 
         return AudioSnapshot(
             devices: devs,
-            hasCrispDriver: driverLoaded(devs),
+            hasCrispDriver: native,
             hasCrispDriverOnDisk: fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver"),
             hasBlackHole2ch: hasBH2,
             hasBlackHole2chOnDisk: hasBH2Disk,
@@ -274,5 +302,34 @@ final class CoreAudioMonitor {
             defaultInputUID: defInUID,
             defaultOutputUID: defOutUID
         )
+    }
+}
+
+final class CoreAudioServiceWatcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.crisp-local.hal-watcher", qos: .userInitiated)
+    private var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyServiceRestarted,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var block: AudioObjectPropertyListenerBlock?
+
+    func start(_ onRestart: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
+            removeLocked()
+            let listener: AudioObjectPropertyListenerBlock = { _, _ in onRestart() }
+            block = listener
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, listener)
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in removeLocked() }
+    }
+
+    private func removeLocked() {
+        guard let listener = block else { return }
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, listener)
+        block = nil
     }
 }
