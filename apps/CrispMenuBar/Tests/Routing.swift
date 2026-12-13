@@ -151,7 +151,7 @@ struct RoutingTests {
         for name in [NSAppearance.Name.aqua, .darkAqua] {
             NSAppearance(named: name)!.performAsCurrentDrawingAppearance {
                 let bg = luminance(name == .aqua ? NSColor(white: 0.93, alpha: 1) : NSColor(white: 0.23, alpha: 1))
-                for color in [CrispStyle.greenColor, CrispStyle.errorColor] {
+                for color in [CrispStyle.greenColor, CrispStyle.amberColor, CrispStyle.errorColor] {
                     let fg = luminance(color)
                     let ratio = (max(fg, bg) + 0.05) / (min(fg, bg) + 0.05)
                     precondition(ratio >= 4.5, "Insufficient contrast: \(ratio)")

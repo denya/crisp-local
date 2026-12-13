@@ -37,12 +37,6 @@ final class CrispController: ObservableObject {
             }
         }
     }
-    @Published var previewMic = false {
-        didSet {
-            guard previewMic != oldValue else { return }
-            if previewMic { reconcile() } else { tick() }
-        }
-    }
     @Published var lastBanner: String?
     @Published private(set) var installingDriver = false
     @Published private(set) var loadingDriver = false
@@ -106,7 +100,6 @@ final class CrispController: ObservableObject {
                 guard let self else { return }
                 self.sleeping = true
                 self.wakeRefreshTask?.cancel()
-                self.previewMic = false
                 self.studio.interrupt()
                 self.mic.stop("Off", sync: true)
                 self.speaker.stop("Off", sync: true)
@@ -182,7 +175,6 @@ final class CrispController: ObservableObject {
     private func applySnapshot(_ current: AudioSnapshot) {
         guard !sleeping, !quitting else { return }
         if current != snapshot { snapshot = current }
-        if current.crispMicInUse && previewMic { previewMic = false }
         if (studio.busy || studio.playing != nil) && (current.crispMicInUse || current.crispSpeakerInUse) {
             studio.interrupt("Call detected. Mic test stopped.")
         }
@@ -211,12 +203,11 @@ final class CrispController: ObservableObject {
             }
             let active = side == .mic ? snapshot.crispMicInUse : snapshot.crispSpeakerInUse
             let names = side == .mic ? snapshot.activeInputAppNames : snapshot.activeOutputAppNames
-            let preview = side == .mic && previewMic && !active
-            let needed = active || preview || !settings.autoDetect
+            let needed = active || !settings.autoDetect
             if side == .mic && (needed || bridge.running) && !microphoneAllowed() { continue }
             let route = engines.pipeline(settings, side: side, device: device, native: snapshot.hasCrispDriver)
             bridge.reconcile(route, enabled: settings.enabled(side), needed: needed,
-                             app: preview ? "Mic preview" : names.first,
+                             app: names.first,
                              mix: route.nativeControls || engines.supportsMix(settings, side) ? settings.mix(side) : nil)
         }
     }
@@ -236,7 +227,6 @@ final class CrispController: ObservableObject {
             }
         default:
             mic.stop("Microphone access denied")
-            if previewMic { lastBanner = Studio.permissionMessage; previewMic = false }
         }
         return false
     }
@@ -484,6 +474,10 @@ final class CrispController: ObservableObject {
         }
     }
 
+    var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.1"
+    }
+
     func record() {
         refreshSnapshotNow()
         guard !studio.busy else { return }
@@ -491,7 +485,6 @@ final class CrispController: ObservableObject {
             lastBanner = "Finish your call before recording a mic test."
             return
         }
-        previewMic = false
         studio.record(root: repoRoot, settings: effectiveSettings, device: resolved(.mic), directory: crispDir)
     }
 }

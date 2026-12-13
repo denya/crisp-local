@@ -31,10 +31,20 @@ private struct MenuIcon: View {
 }
 
 extension View {
-    func card() -> some View {
-        padding(12)
-            .background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(.primary.opacity(0.07)))
+    func card(cornerRadius: CGFloat = 12, padding amount: CGFloat = 12) -> some View {
+        self.padding(amount)
+            .background(CrispStyle.surface, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.16), CrispStyle.stroke],
+                            startPoint: .top,
+                            endPoint: UnitPoint(x: 0.5, y: 0.12)
+                        ),
+                        lineWidth: 1
+                    )
+            )
     }
 }
 
@@ -49,70 +59,89 @@ struct CrispPopoverView: View {
 
     var body: some View {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
-        let height = max(360, (screen?.visibleFrame.height ?? 800) - 48)
+        let height = max(380, (screen?.visibleFrame.height ?? 800) - 48)
         ViewThatFits(in: .vertical) {
             content.fixedSize(horizontal: false, vertical: true)
             ScrollView { content }.frame(height: height)
         }
-        .frame(width: 326)
+        .frame(width: 344)
         .frame(maxHeight: height)
         .fixedSize(horizontal: false, vertical: true)
+        .background(CrispStyle.canvas)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .tint(CrispStyle.button)
-        .onDisappear { controller.previewMic = false }
     }
 
     private var content: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 9) {
             HStack(spacing: 8) {
                 Image(systemName: "waveform")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(CrispStyle.green)
-                Text("Crisp Local").font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .frame(width: 24, height: 24)
+                    .background(CrispStyle.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text("Crisp Local")
+                    .font(.system(size: 15.5, weight: .semibold, design: .rounded))
+                RouteStatusPill(mic: controller.mic, speaker: controller.speaker)
                 Spacer()
-                Button {
-                    controller.previewMic.toggle()
-                } label: {
-                    Image(systemName: controller.previewMic ? "stop.circle.fill" : "waveform")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(controller.previewMic ? CrispStyle.green : .secondary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
-                .disabled(studio.busy || controller.snapshot.crispMicInUse || !controller.installed(.mic) || controller.resolved(.mic) == nil)
-                .accessibilityLabel(controller.previewMic ? "Stop mic preview" : "Start mic preview")
-                .help(controller.previewMic ? "Stop live mic monitor" : "Monitor live mic spectrum without a call")
                 Button(action: controller.showSettings) {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                         .frame(width: 26, height: 26)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CrispPressStyle())
                 .accessibilityLabel("Settings")
                 .help("Settings (⌘,)")
                 .keyboardShortcut(",", modifiers: .command)
             }
             .padding(.horizontal, 2)
+            .padding(.bottom, 1)
 
-            RouteCard(controller: controller, bridge: controller.mic)
-            RouteCard(controller: controller, bridge: controller.speaker)
-            StudioCard(studio: studio, record: controller.record, speaker: controller.resolved(.speaker),
-                       inCall: controller.snapshot.crispMicInUse || controller.snapshot.crispSpeakerInUse,
-                       preview: controller.settings.micAccent ? "Accent" : "Noise Cancellation")
             if let message = controller.lastBanner {
                 Notice(text: message) { controller.lastBanner = nil }
             }
-            HStack {
+
+            RouteCard(controller: controller, bridge: controller.mic)
+            RouteCard(controller: controller, bridge: controller.speaker)
+            StudioCard(
+                studio: studio,
+                record: controller.record,
+                speaker: controller.resolved(.speaker),
+                inCall: controller.snapshot.crispMicInUse || controller.snapshot.crispSpeakerInUse,
+                preview: controller.settings.micAccent ? "Accent" : "Noise Cancellation"
+            )
+
+            HStack(spacing: 5) {
+                Text("v\(controller.appVersion)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(CrispStyle.muted)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
+                    .buttonStyle(CrispPressStyle())
+                    .font(.system(size: 11))
+                    .foregroundStyle(CrispStyle.muted)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11.5))
-            .foregroundStyle(.secondary)
             .padding(.horizontal, 4)
+            .padding(.top, 1)
         }
         .padding(12)
+    }
+}
+
+private struct RouteStatusPill: View {
+    @ObservedObject var mic: AudioBridge
+    @ObservedObject var speaker: AudioBridge
+
+    var body: some View {
+        let active = (mic.running && !mic.bypass) || (speaker.running && !speaker.bypass)
+        if active {
+            CrispStatusPill(text: "LIVE", color: CrispStyle.green)
+        } else if mic.running || speaker.running {
+            CrispStatusPill(text: "BYPASS", color: CrispStyle.amber)
+        }
     }
 }
 
@@ -120,15 +149,35 @@ struct Notice: View {
     let text: String
     let dismiss: () -> Void
     var body: some View {
-        HStack(alignment: .top) {
-            Image(systemName: "info.circle")
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(CrispStyle.green)
+                .font(.system(size: 12))
+                .padding(.top, 1)
             ScrollView {
-                Text(text).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(maxHeight: 72).scrollBounceBehavior(.basedOnSize)
-            Spacer()
-            Button(action: dismiss) { Image(systemName: "xmark") }
-                .buttonStyle(.plain).accessibilityLabel("Dismiss")
-        }.padding(8)
+                Text(text)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary.opacity(0.9))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 72)
+            .scrollBounceBehavior(.basedOnSize)
+            Spacer(minLength: 0)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(CrispStyle.muted)
+            }
+            .buttonStyle(CrispPressStyle())
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(9)
+        .background(CrispStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(CrispStyle.stroke, lineWidth: 1)
+        )
     }
 }
 
@@ -153,9 +202,9 @@ private struct StudioCard: View {
     let preview: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("Test Mic")
                         .font(.system(size: 13, weight: .semibold))
                     Text(inCall ? "Available after your call" : studio.phase == .idle && studio.error == nil && studio.status != "Cancelled"
@@ -163,17 +212,20 @@ private struct StudioCard: View {
                          : studio.status)
                         .monospacedDigit()
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(CrispStyle.muted)
                         .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if studio.busy {
                     if studio.phase == .recording {
                         Button("Stop", action: studio.finishEarly)
+                            .buttonStyle(CrispPrimaryButtonStyle())
+                            .controlSize(.small)
                     } else {
                         ProgressView().controlSize(.small)
                     }
                     Button("Cancel") { studio.cancel() }
+                        .buttonStyle(.bordered)
                 } else {
                     Button(studio.phase == .ready ? "Again" : "Record", action: record)
                         .disabled(inCall)
@@ -191,6 +243,7 @@ private struct StudioCard: View {
                     playback(.processed).disabled(inCall)
                     Spacer(minLength: 0)
                     Button(action: studio.reveal) { Image(systemName: "folder") }
+                        .buttonStyle(.bordered)
                         .accessibilityLabel("Reveal in Finder")
                         .help("Reveal in Finder")
                 }
@@ -206,5 +259,6 @@ private struct StudioCard: View {
             Label((playing ? "Stop " : "Play ") + track.rawValue, systemImage: playing ? "stop.fill" : "play.fill")
                 .foregroundStyle(playing ? CrispStyle.green : .primary)
         }
+        .buttonStyle(.bordered)
     }
 }

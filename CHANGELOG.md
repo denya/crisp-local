@@ -4,6 +4,13 @@ Technical improvements and architecture upgrades on top of upstream [`sliday/cri
 
 ---
 
+## v1.2.1 (2026-12-13) — Native macOS HIG Popover Polish
+
+- **Cleaner popover header:** removed the redundant live mic preview toggle button; added a live `LIVE` / `BYPASS` status pill next to the title alongside the single `Settings (⌘,)` icon button.
+- **Native macOS HIG visual polish:** upgraded `RouteCard`, `StudioCard`, and popover surfaces to adaptive Light/Dark macOS HIG surfaces (`CrispStyle`), tinted route icon tiles, custom spring-animated `CrispSwitch`, status dots (green active / amber bypass / muted idle), live `-XX dB` noise reduction capsule badge, and sleek device pickers — all verified `>= 4.5:1` WCAG contrast in Aqua and Dark Aqua.
+
+---
+
 ## v1.2.0 (2026-12-13) — DSP, CoreAudio HAL, Test Mic & Stability Hardening
 
 - **Zero-restart live controls & latency-aligned bypass (`crisp-df-native`):**

@@ -6,7 +6,7 @@ ROOT=$(CDPATH='' cd -- "$DIR/../.." && pwd)
 OUT=${CRISP_BUILD_DIR:-$ROOT}
 SIGN_ID=${CRISP_SIGN_IDENTITY:--}
 RELEASE=${CRISP_RELEASE:-0}
-VERSION=1.2.0
+VERSION=1.2.1
 usage() {
   echo "Usage: $0 [--release] [--version X.Y.Z] [--sign IDENTITY]" >&2
   exit 64
