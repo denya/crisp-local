@@ -10,10 +10,14 @@ swiftc -warnings-as-errors -parse-as-library -module-cache-path "$cache" \
     "$dir/Tests/Routing.swift" -o "$dir/.build/test-routing"
 # Exercise the real bundle layout outside the checkout with no Python or developer overrides.
 [ -x Crisp.app/Contents/Helpers/crisp-df-native ] || "$dir/build.sh"
-scratch=$(mktemp -d /private/tmp/crisp-test.XXXXXXXX)
+swiftc -O -warnings-as-errors -parse-as-library -module-cache-path "$cache" \
+    -target arm64-apple-macosx14.2 -framework AudioToolbox -framework AVFoundation \
+    "$dir/Sources/FileCleaner.swift" "$dir/Tests/FileCleanerTests.swift" -o "$dir/.build/test-file-cleaner"
+"$dir/.build/test-file-cleaner" "$@"
+scratch=$(mktemp -d "${CRISP_TEST_TMPDIR:-/private/tmp}/crisp-test.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 app="$scratch/Test Crisp.app"
 ditto Crisp.app "$app"
 plutil -remove CrispRepoRoot "$app/Contents/Info.plist" 2>/dev/null || true
 cp "$dir/.build/test-routing" "$app/Contents/MacOS/Crisp"
-env -i PATH=/usr/bin:/bin HOME="$scratch" CRISP_TEST_VIRTUAL_IO="${CRISP_TEST_VIRTUAL_IO:-0}" "$app/Contents/MacOS/Crisp"
+env -i PATH=/usr/bin:/bin HOME="$scratch" TMPDIR="$scratch" CRISP_TEST_VIRTUAL_IO="${CRISP_TEST_VIRTUAL_IO:-0}" "$app/Contents/MacOS/Crisp"

@@ -3,7 +3,7 @@
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 PKG_DIR="$ROOT/packaging/pkg"
-VERSION=1.2.1
+VERSION=1.3.0
 OUT="$ROOT/dist"
 APP_ID=
 INSTALLER_ID=

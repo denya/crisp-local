@@ -4,6 +4,13 @@ Technical improvements and architecture upgrades on top of upstream [`sliday/cri
 
 ---
 
+## v1.3.0 (2026-12-14) — Clean audio files locally
+
+- Drop a recording into the menu bar panel or choose it in Finder. Crisp processes speech locally and exports a separate 48 kHz mono WAV.
+- Reopen the panel to check progress or cancel. The original recording stays untouched.
+
+---
+
 ## v1.2.1 (2026-12-13) — Native macOS HIG Popover Polish
 
 - **Cleaner popover header:** removed the redundant live mic preview toggle button; added a live `LIVE` / `BYPASS` status pill next to the title alongside the single `Settings (⌘,)` icon button.

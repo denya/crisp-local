@@ -105,6 +105,7 @@ struct CrispPopoverView: View {
 
             RouteCard(controller: controller, bridge: controller.mic)
             RouteCard(controller: controller, bridge: controller.speaker)
+            FileCleanerCard()
             StudioCard(
                 studio: studio,
                 record: controller.record,

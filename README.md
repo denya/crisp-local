@@ -4,6 +4,8 @@
 
 # Crisp Local
 
+**Clean a recording.** Open the menu bar panel and drop one audio file on “Drop audio or choose a file…” or click to browse. Choose a new name for the cleaned copy. Speech is filtered locally and saved as a 48 kHz mono WAV. The original stays untouched. Reopen the panel to cancel a running job.
+
 **100% on-device bidirectional voice denoising, live English accent clarity, and a bot-free private meeting recorder for macOS (Apple Silicon).**
 
 No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Everything runs natively on your Mac via our own CoreAudio HAL driver (`CrispVirtualAudio.driver`), native Rust DeepFilterNet3 (`0.67 ms/frame`), SwiftUI, optional Neural Speaker Gate & cloned-voice accent, local ASR, local Ollama coaching, and an isolated offline `gbrain` archive.
@@ -16,11 +18,11 @@ No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Ev
 
 **No Terminal, no Python, no Homebrew, no BlackHole required.** Everything for real-time noise cancellation (native Rust DeepFilterNet3 + `CrispVirtualAudio.driver`) is bundled, Developer ID signed, and **Apple-notarized**:
 
-- **[Download Crisp Local Installer (`.pkg`, ~14 MB — Recommended)](https://github.com/denya/crisp-local/releases/download/v1.2.1/Crisp-1.2.1-arm64.pkg)** — installs `/Applications/Crisp.app` + `CrispVirtualAudio.driver` in one click and reloads CoreAudio (no Mac reboot required).
+- **[Download Crisp Local Installer (`.pkg`, ~14 MB — Recommended)](https://github.com/denya/crisp-local/releases/download/v1.3.0/Crisp-1.3.0-arm64.pkg)** — installs `/Applications/Crisp.app` + `CrispVirtualAudio.driver` in one click and reloads CoreAudio (no Mac reboot required).
 - **[All Releases & Checksums →](https://github.com/denya/crisp-local/releases/latest)**
 
 ### Quick Start (30 seconds)
-1. Double-click **`Crisp-1.2.1-arm64.pkg`** and complete the macOS installer (macOS 14.2+, Apple Silicon).
+1. Double-click **`Crisp-1.3.0-arm64.pkg`** and complete the macOS installer (macOS 14.2+, Apple Silicon).
 2. Open **Crisp** from Applications (menu bar waveform icon) and allow Microphone access when prompted.
 3. In **Google Meet / Zoom / Slack**, pick:
    - **Microphone:** `Crisp Microphone`

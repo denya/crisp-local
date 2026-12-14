@@ -1,3 +1,4 @@
+import AVFoundation
 // Offline checks by default. CRISP_TEST_VIRTUAL_IO=1 also exercises the installed hidden HAL endpoints.
 import AppKit
 import CoreAudio
@@ -38,6 +39,7 @@ struct RoutingTests {
     }
 
     @MainActor static func main() async throws {
+        try testFileCleaner(library: Bundle.main.privateFrameworksURL!, resources: Bundle.main.resourceURL!)
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
         try testBundle(scratch)
@@ -499,4 +501,58 @@ struct RoutingTests {
         precondition(stalled.storageError != nil && fm.fileExists(atPath: protected.path))
         print("PASS offline model scan, progress, retry, HTTP errors, cancellation, settings reset and safe cleanup")
     }
+}
+
+private func testFileCleaner(library: URL, resources: URL) throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let input = dir.appendingPathComponent("source.wav")
+    let output = dir.appendingPathComponent("clean.wav")
+    let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100 + 147)!
+    buffer.frameLength = buffer.frameCapacity
+    var seed: UInt32 = 123
+    for i in 0..<Int(buffer.frameLength) {
+        seed = seed &* 1664525 &+ 1013904223
+        let sample = Float(seed) / Float(UInt32.max) * 0.2 - 0.1
+        buffer.floatChannelData![0][i] = sample
+        buffer.floatChannelData![1][i] = sample
+    }
+    var settings = format.settings
+    settings[AVLinearPCMIsNonInterleaved] = false
+    try AVAudioFile(forWriting: input, settings: settings).write(from: buffer)
+    let original = try Data(contentsOf: input)
+    func run(_ destination: URL) throws {
+        try FileCleaner.clean(input, to: destination, library: library, resources: resources)
+    }
+    try run(output)
+    let wav = try AVAudioFile(forReading: output)
+    precondition(wav.processingFormat.sampleRate == 48000 && wav.processingFormat.channelCount == 1)
+    precondition(abs(wav.length - 48160) <= 1, "Unexpected duration: \(wav.length)")
+    let cleaned = AVAudioPCMBuffer(pcmFormat: wav.processingFormat, frameCapacity: UInt32(wav.length))!
+    try wav.read(into: cleaned)
+    let samples = UnsafeBufferPointer(start: cleaned.floatChannelData![0], count: Int(cleaned.frameLength))
+    let rms = sqrt(samples.reduce(Float.zero) { $0 + $1 * $1 } / Float(samples.count))
+    precondition(rms > 0 && rms < 0.04, "Unexpected residual noise: \(rms)")
+    for url in [input, output] {
+        do { try run(url); fatalError("Overwrote an existing file") }
+        catch is FileCleaner.Failure {}
+    }
+    let after = try Data(contentsOf: input)
+    precondition(original == after)
+    let tiny = dir.appendingPathComponent("short.wav")
+    let target = dir.appendingPathComponent("short-clean.wav")
+    try Data("invalid".utf8).write(to: tiny)
+    do {
+        try FileCleaner.clean(tiny, to: target, library: library, resources: resources)
+        fatalError("Invalid input accepted")
+    } catch is FileCleaner.Failure {}
+    precondition(!FileManager.default.fileExists(atPath: target.path))
+    buffer.frameLength = 147
+    try AVAudioFile(forWriting: tiny, settings: settings).write(from: buffer)
+    try FileCleaner.clean(tiny, to: target, library: library, resources: resources)
+    let short = try AVAudioFile(forReading: target)
+    precondition(abs(short.length - 160) <= 1)
+    print("File cleaner passed: \(samples.count) frames, residual RMS \(rms)")
 }
